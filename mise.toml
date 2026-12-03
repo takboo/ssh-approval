@@ -1,0 +1,53 @@
+[tools]
+go = "1.27.4"
+gitleaks = "8.30.1"
+
+[tasks.setup]
+description = "Enable the repository's Git hooks for this checkout"
+run = '''
+set -eu
+root=$(git rev-parse --show-toplevel)
+if [ "$(pwd -P)" != "$(cd "$root" && pwd -P)" ]; then
+  echo "Run setup from the ssh-approval checkout root." >&2
+  exit 1
+fi
+if current=$(git config --get core.hooksPath); then
+  if [ "$current" = .githooks ]; then
+    exit 0
+  fi
+  echo "A custom core.hooksPath is set. Integrate the hooks in .githooks with your existing hooks." >&2
+  exit 1
+else
+  status=$?
+  [ "$status" -eq 1 ] || exit "$status"
+fi
+hooks=$(git rev-parse --git-path hooks)
+for hook in "$hooks"/*; do
+  case "$hook" in *.sample) continue ;; esac
+  if [ -f "$hook" ] && [ -x "$hook" ]; then
+    echo "Existing executable Git hooks found. Integrate .githooks with them before switching." >&2
+    exit 1
+  fi
+done
+git config --local core.hooksPath .githooks
+'''
+
+[tasks.check]
+description = "Check formatting, Go code, Git hooks and staged secrets"
+run = '''
+set -eu
+unformatted=$(gofmt -l .)
+if [ -n "$unformatted" ]; then
+  printf 'Run gofmt on the following files:\n%s\n' "$unformatted" >&2
+  exit 1
+fi
+go vet ./...
+go test ./...
+mise run build
+scripts/test-hooks
+scripts/check-secrets index
+'''
+
+[tasks.build]
+description = "Build the ssh-approval CLI in bin/"
+run = "go build -trimpath -o bin/ssh-approval ./cmd/ssh-approval"

@@ -1,0 +1,125 @@
+#!/bin/sh
+# Exercise the versioned hooks against local, throwaway work and bare repositories.
+set -eu
+source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$source_dir"
+scan_tool=$(mise which gitleaks)
+go=$(mise which go)
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/ssh-hook-test.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
+trap 'exit 1' HUP INT TERM
+tmp=$(cd "$tmp" && pwd -P)
+"$go" build -o "$tmp/checker" ./tools/secretcheck
+
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+export GIT_AUTHOR_NAME=Fixture GIT_AUTHOR_EMAIL=fixture@example.invalid
+export GIT_COMMITTER_NAME=Fixture GIT_COMMITTER_EMAIL=fixture@example.invalid
+export HOOK_TEST_CHECKER="$tmp/checker" HOOK_TEST_SCANNER="$scan_tool"
+
+git init -q -b main "$tmp/work"
+git init -q --bare "$tmp/remote.git"
+cd "$tmp/work"
+git config core.hooksPath .githooks
+git remote add origin "$tmp/remote.git"
+cp -R "$source_dir/.githooks" .
+mkdir scripts
+# Build once. Every invocation in the fixture exercises the same Go checker.
+cat > scripts/check-secrets <<'HOOK'
+#!/bin/sh
+exec "$HOOK_TEST_CHECKER" "$HOOK_TEST_SCANNER" "$@"
+HOOK
+chmod +x scripts/check-secrets
+git add .githooks scripts
+git commit -qm 'Clean baseline'
+git push -q origin main
+scripts/check-secrets ci
+
+ssh-keygen -q -t ed25519 -N '' -f "$tmp/throwaway"
+sed -n '2p' "$tmp/throwaway" > "$tmp/markers"
+printf '%s\n' 'PRIVATE KEY-----' 'fixture-sensitive-marker' >> "$tmp/markers"
+blocked() {
+    if "$@" > "$tmp/result" 2>&1; then
+        echo "Expected the secret check to reject $1" >&2
+        exit 1
+    fi
+    if ! grep -q 'secret check blocked:' "$tmp/result"; then
+        echo "$1 failed without the expected hook diagnostic" >&2
+        exit 1
+    fi
+    if grep -Fq -f "$tmp/markers" "$tmp/result"; then
+        echo 'Hook diagnostics exposed fixture data' >&2
+        exit 1
+    fi
+}
+
+cp "$tmp/throwaway" note.txt
+git add note.txt
+printf 'Clean worktree\n' > note.txt
+blocked git commit -qm 'Staged key despite clean working copy'
+blocked scripts/check-secrets ci
+printf 'fixture-sensitive-marker  \n' > note.txt
+git add note.txt
+blocked git commit -qm 'Staged whitespace'
+printf '<<<<<<< fixture-sensitive-marker\n' > note.txt
+git add note.txt
+blocked .githooks/pre-merge-commit
+printf 'Clean snapshot\n' > note.txt
+git add note.txt
+cp "$tmp/throwaway" note.txt
+git commit -qm 'Clean index despite unstaged key'
+git restore note.txt
+blocked env HOOK_TEST_SCANNER="$tmp/missing-scanner" scripts/check-secrets index
+
+# A merge may add a secret absent from BOTH parents.
+git switch -qc clean-side
+printf 'Side change\n' > note.txt
+git add note.txt
+git commit -qm 'Clean side'
+git switch -q main
+printf 'Main change\n' > note.txt
+git add note.txt
+git commit -qm 'Clean main'
+cp "$tmp/throwaway" note.txt
+git add note.txt
+tree=$(git write-tree)
+merge=$(git commit-tree "$tree" -p main -p clean-side -m 'Merge resolution')
+git restore --source=HEAD --staged --worktree note.txt
+git update-ref refs/heads/merged "$merge"
+blocked git push -q origin merged
+git branch -D merged > /dev/null
+
+git switch -qc private-path
+mkdir .local
+printf '{}\n' > .local/hosts.json
+git add .local/hosts.json
+blocked git commit -qm 'Private machine config'
+git -c core.hooksPath=/dev/null commit -qm 'Historic private path'
+git switch -q main
+blocked git merge --no-ff --no-edit private-path
+git merge --abort
+git switch -q private-path
+git rm -q .local/hosts.json
+git commit -qm 'Remove private path'
+git switch -q main
+blocked git push -q origin private-path:refs/heads/first
+blocked scripts/check-secrets ci
+
+# A clean new increment can follow legacy history without rescanning old commits.
+git -c core.hooksPath=/dev/null push -q origin private-path
+git switch -q private-path
+printf 'Clean increment\n' > note.txt
+git add note.txt
+git commit -qm 'Clean increment'
+git switch -q main
+git push -q origin private-path
+git switch -q private-path
+cp "$tmp/throwaway" note.txt
+git add note.txt
+git -c core.hooksPath=/dev/null commit -qm 'Historic key'
+git rm -q note.txt
+git commit -qm 'Remove key'
+git switch -q main
+blocked git push -q origin main private-path
+git push -q origin :refs/heads/private-path
+echo 'Git hooks passed index, redaction, merge, full-history and incremental push checks.'
