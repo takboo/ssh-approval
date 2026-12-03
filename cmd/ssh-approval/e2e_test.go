@@ -74,11 +74,15 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+type mockAgentKey struct {
+	comment string
+	pubBlob []byte
+	privKey ed25519.PrivateKey
+}
+
 type mockSSHAgent struct {
 	sockPath string
-	comment  string
-	pubBlob  []byte
-	privKey  ed25519.PrivateKey
+	keys     []mockAgentKey
 	listener net.Listener
 
 	reject        atomic.Bool
@@ -112,13 +116,83 @@ func sshReadString(b []byte) ([]byte, []byte, error) {
 	return b[4 : 4+n], b[4+n:], nil
 }
 
-func newMockSSHAgent(t *testing.T, sockPath, comment string) *mockSSHAgent {
+func generateMockAgentKey(t *testing.T, comment string) mockAgentKey {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatalf("generate ed25519 key: %v", err)
 	}
 	pubBlob := append(sshEncodeString([]byte("ssh-ed25519")), sshEncodeString(pub)...)
+	return mockAgentKey{comment: comment, pubBlob: pubBlob, privKey: priv}
+}
+
+func loadOpenSSHEd25519Key(t *testing.T, keyPath, comment string) mockAgentKey {
+	t.Helper()
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		t.Fatalf("read key %s: %v", keyPath, err)
+	}
+	var b64 strings.Builder
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "-----") {
+			continue
+		}
+		b64.WriteString(line)
+	}
+	blob, err := base64.StdEncoding.DecodeString(b64.String())
+	if err != nil {
+		t.Fatalf("decode key %s: %v", keyPath, err)
+	}
+	const magic = "openssh-key-v1\x00"
+	if !bytes.HasPrefix(blob, []byte(magic)) {
+		t.Fatalf("key %s missing openssh-key-v1 header", keyPath)
+	}
+	rest := blob[len(magic):]
+	for range 3 { // ciphername, kdfname, kdfoptions
+		if _, rest, err = sshReadString(rest); err != nil {
+			t.Fatalf("parse key %s header: %v", keyPath, err)
+		}
+	}
+	if len(rest) < 4 || binary.BigEndian.Uint32(rest[:4]) != 1 {
+		t.Fatalf("key %s expected 1 key", keyPath)
+	}
+	rest = rest[4:]
+	pubBlob, rest, err := sshReadString(rest)
+	if err != nil {
+		t.Fatalf("parse key %s pubBlob: %v", keyPath, err)
+	}
+	privBlock, _, err := sshReadString(rest)
+	if err != nil || len(privBlock) < 8 {
+		t.Fatalf("parse key %s privBlock: %v", keyPath, err)
+	}
+	privRest := privBlock[8:] // checkint1, checkint2
+	keyType, privRest, err := sshReadString(privRest)
+	if err != nil || string(keyType) != "ssh-ed25519" {
+		t.Fatalf("parse key %s type=%q err=%v", keyPath, string(keyType), err)
+	}
+	pub32, privRest, err := sshReadString(privRest)
+	if err != nil || len(pub32) != ed25519.PublicKeySize {
+		t.Fatalf("parse key %s pub32 len=%d err=%v", keyPath, len(pub32), err)
+	}
+	priv64, _, err := sshReadString(privRest)
+	if err != nil || len(priv64) != ed25519.PrivateKeySize {
+		t.Fatalf("parse key %s priv64 len=%d err=%v", keyPath, len(priv64), err)
+	}
+	return mockAgentKey{
+		comment: comment,
+		pubBlob: append([]byte(nil), pubBlob...),
+		privKey: ed25519.PrivateKey(append([]byte(nil), priv64...)),
+	}
+}
+
+func newMockSSHAgent(t *testing.T, sockPath, comment string) *mockSSHAgent {
+	t.Helper()
+	return newMultiKeyMockSSHAgent(t, sockPath, []mockAgentKey{generateMockAgentKey(t, comment)})
+}
+
+func newMultiKeyMockSSHAgent(t *testing.T, sockPath string, keys []mockAgentKey) *mockSSHAgent {
+	t.Helper()
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		t.Fatalf("listen mock agent %s: %v", sockPath, err)
@@ -129,9 +203,7 @@ func newMockSSHAgent(t *testing.T, sockPath, comment string) *mockSSHAgent {
 	}
 	a := &mockSSHAgent{
 		sockPath: sockPath,
-		comment:  comment,
-		pubBlob:  pubBlob,
-		privKey:  priv,
+		keys:     append([]mockAgentKey(nil), keys...),
 		listener: ln,
 		conns:    make(map[net.Conn]struct{}),
 		closedCh: make(chan struct{}),
@@ -153,7 +225,11 @@ func (a *mockSSHAgent) SetHold(release <-chan struct{}, entered chan<- struct{})
 	a.mu.Unlock()
 }
 func (a *mockSSHAgent) AuthorizedKey() string {
-	return "ssh-ed25519 " + base64.StdEncoding.EncodeToString(a.pubBlob) + " " + a.comment
+	return a.AuthorizedKeyAt(0)
+}
+func (a *mockSSHAgent) AuthorizedKeyAt(idx int) string {
+	k := a.keys[idx]
+	return "ssh-ed25519 " + base64.StdEncoding.EncodeToString(k.pubBlob) + " " + k.comment
 }
 
 func (a *mockSSHAgent) Close() {
@@ -235,10 +311,12 @@ func (a *mockSSHAgent) handleMessage(msg []byte) []byte {
 		var buf bytes.Buffer
 		buf.WriteByte(sshAgentIdentitiesAnswer)
 		var nkeys [4]byte
-		binary.BigEndian.PutUint32(nkeys[:], 1)
+		binary.BigEndian.PutUint32(nkeys[:], uint32(len(a.keys)))
 		buf.Write(nkeys[:])
-		buf.Write(sshEncodeString(a.pubBlob))
-		buf.Write(sshEncodeString([]byte(a.comment)))
+		for _, k := range a.keys {
+			buf.Write(sshEncodeString(k.pubBlob))
+			buf.Write(sshEncodeString([]byte(k.comment)))
+		}
 		return buf.Bytes()
 
 	case sshAgentSignRequest:
@@ -263,14 +341,24 @@ func (a *mockSSHAgent) handleMessage(msg []byte) []byte {
 			return []byte{sshAgentFailure}
 		}
 		keyBlob, rest, err := sshReadString(msg[1:])
-		if err != nil || !bytes.Equal(keyBlob, a.pubBlob) {
+		if err != nil {
+			return []byte{sshAgentFailure}
+		}
+		var matched *mockAgentKey
+		for i := range a.keys {
+			if bytes.Equal(keyBlob, a.keys[i].pubBlob) {
+				matched = &a.keys[i]
+				break
+			}
+		}
+		if matched == nil {
 			return []byte{sshAgentFailure}
 		}
 		data, _, err := sshReadString(rest)
 		if err != nil {
 			return []byte{sshAgentFailure}
 		}
-		sig := ed25519.Sign(a.privKey, data)
+		sig := ed25519.Sign(matched.privKey, data)
 		sigBlob := append(sshEncodeString([]byte("ssh-ed25519")), sshEncodeString(sig)...)
 		a.approvedCount.Add(1)
 		return append([]byte{sshAgentSignResponse}, sshEncodeString(sigBlob)...)
@@ -322,7 +410,7 @@ func generateSSHKey(t *testing.T, keyPath string) string {
 	return strings.TrimSpace(string(pub))
 }
 
-func startTestSSHD(t *testing.T, root, name, authKeys string) *testSSHD {
+func startTestSSHD(t *testing.T, root, name, authKeys string, extraArgs ...string) *testSSHD {
 	t.Helper()
 	sshdPath := findSSHD(t)
 	hostKey := filepath.Join(root, name+"_hk")
@@ -340,14 +428,14 @@ func startTestSSHD(t *testing.T, root, name, authKeys string) *testSSHD {
 		t.Fatalf("create sshd log %s: %v", logPath, err)
 	}
 	srv := &testSSHD{name: name, port: port, logPath: logPath}
-	cmd := exec.Command(sshdPath,
+	sshdArgs := []string{
 		"-D", "-e",
 		"-f", "/dev/null",
 		"-p", fmt.Sprintf("%d", port),
 		"-h", hostKey,
 		"-o", "ListenAddress=127.0.0.1",
 		"-o", "PidFile=none",
-		"-o", "AuthorizedKeysFile="+authKeysPath,
+		"-o", "AuthorizedKeysFile=" + authKeysPath,
 		"-o", "StrictModes=no",
 		"-o", "UsePAM=no",
 		"-o", "PasswordAuthentication=no",
@@ -356,7 +444,9 @@ func startTestSSHD(t *testing.T, root, name, authKeys string) *testSSHD {
 		"-o", "AllowAgentForwarding=yes",
 		"-o", "PrintMotd=no",
 		"-o", "PrintLastLog=no",
-	)
+	}
+	sshdArgs = append(sshdArgs, extraArgs...)
+	cmd := exec.Command(sshdPath, sshdArgs...)
 	cmd.Stderr = logFile
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
@@ -961,4 +1051,163 @@ func TestE2EHardExpiry(t *testing.T) {
 	if stdout, _, code := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "after"); code == 0 || env.defaultAgent.SignCount() != 0 {
 		t.Fatalf("post-expiry run: code=%d stdout=%q default=%d", code, stdout, env.defaultAgent.SignCount())
 	}
+}
+
+func TestE2EMultiKeyAgentSelection(t *testing.T) {
+	root, err := os.MkdirTemp("/tmp", "sa-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp /tmp/sa-*: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+
+	binPath := getCompiledCLI(t)
+	stateDir := filepath.Join(root, "st")
+	defaultAgent := newMockSSHAgent(t, filepath.Join(root, "d.sock"), "default-agent")
+
+	// Generate key #8 on disk (leaving both private key8 and public key8.pub on disk)
+	// and load 10 keys into approverAgent with key #8 at index 7 (past MaxAuthTries=6).
+	key8Path := filepath.Join(root, "key8")
+	key8PubLine := generateSSHKey(t, key8Path)
+	key8PubPath := key8Path + ".pub"
+	keys := make([]mockAgentKey, 10)
+	for i := range keys {
+		if i == 7 {
+			keys[i] = loadOpenSSHEd25519Key(t, key8Path, "approver-key-8")
+		} else {
+			keys[i] = generateMockAgentKey(t, fmt.Sprintf("approver-key-%d", i+1))
+		}
+	}
+	approverAgent := newMultiKeyMockSSHAgent(t, filepath.Join(root, "a.sock"), keys)
+	key1PubPath := filepath.Join(root, "key1.pub")
+	if err := os.WriteFile(key1PubPath, []byte(approverAgent.AuthorizedKeyAt(0)+"\n"), 0o600); err != nil {
+		t.Fatalf("write key1.pub: %v", err)
+	}
+
+	triggerKeyPath := filepath.Join(root, "trig")
+	triggerPub := generateSSHKey(t, triggerKeyPath)
+
+	cfgPath := filepath.Join(root, "cfg")
+	executorSSHD := startTestSSHD(t, root, "exec", key8PubLine, "-o", "MaxAuthTries=6")
+	targetSSHD := startTestSSHD(t, root, "targ", key8PubLine, "-o", "MaxAuthTries=6")
+	// unlistedSSHD authorizes only key #2 (index 1, well within MaxAuthTries=6).
+	// target-unlisted configures IdentityFile key1.pub + IdentitiesOnly yes:
+	// with IdentitiesOnly=no, OpenSSH would fall back to trying key #2 and succeed;
+	// with IdentitiesOnly=yes honored, auth must fail non-zero.
+	unlistedSSHD := startTestSSHD(t, root, "unlisted", approverAgent.AuthorizedKeyAt(1), "-o", "MaxAuthTries=6")
+	forcedCmd := fmt.Sprintf(
+		"%s approve --to executor --agent %s --ssh-config %s --remote-bin %s --state-dir %s",
+		binPath, approverAgent.Sock(), cfgPath, binPath, stateDir,
+	)
+	approverSSHD := startTestSSHD(t, root, "appr", fmt.Sprintf(`restrict,command="%s" %s`, forcedCmd, triggerPub))
+
+	u, err := user.Current()
+	if err != nil {
+		t.Fatalf("current user: %v", err)
+	}
+	cfg := fmt.Sprintf(`Host *
+  User %s
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  GlobalKnownHostsFile /dev/null
+  LogLevel ERROR
+  IdentityAgent %s
+
+Host approver
+  HostName 127.0.0.1
+  Port %d
+  IdentityFile %s
+  IdentitiesOnly yes
+  IdentityAgent none
+
+Host executor
+  HostName 127.0.0.1
+  Port %d
+  IdentityFile %s
+  IdentitiesOnly yes
+
+Host target
+  HostName 127.0.0.1
+  Port %d
+  IdentityAgent %s
+  IdentityFile %s
+  IdentitiesOnly yes
+
+Host target-unlisted
+  HostName 127.0.0.1
+  Port %d
+  IdentityAgent %s
+  IdentityFile %s
+  IdentitiesOnly yes
+`, u.Username, defaultAgent.Sock(), approverSSHD.port, triggerKeyPath, executorSSHD.port, key8PubPath, targetSSHD.port, defaultAgent.Sock(), key8PubPath, unlistedSSHD.port, defaultAgent.Sock(), key1PubPath)
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatalf("write ssh config: %v", err)
+	}
+
+	env := &e2eEnv{
+		t:             t,
+		root:          root,
+		binPath:       binPath,
+		stateDir:      stateDir,
+		sshConfig:     cfgPath,
+		defaultAgent:  defaultAgent,
+		approverAgent: approverAgent,
+	}
+
+	stdout, stderr, code := env.runCLI(
+		"open", "--via", "approver", "--host", "target",
+		"--ssh-config", env.sshConfig, "--state-dir", env.stateDir,
+	)
+	if code != 0 {
+		t.Fatalf("open with 10-key agent and MaxAuthTries=6 failed (code=%d): %s", code, stderr)
+	}
+	taskID := strings.TrimSpace(stdout)
+	st := env.readTaskState(taskID)
+	afterOpen := approverAgent.ApprovedSignCount()
+	if afterOpen < 1 || defaultAgent.SignCount() != 0 {
+		t.Fatalf("unexpected signs after open: approver=%d default=%d", afterOpen, defaultAgent.SignCount())
+	}
+
+	// Direct ssh run must select key #8 from approverAgent without hitting MaxAuthTries=6.
+	stdout, stderr, code = env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "ok-key8")
+	if code != 0 || strings.TrimSpace(stdout) != "ok-key8" {
+		t.Fatalf("ssh run failed (code=%d) stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	// GIT_SSH_COMMAND run must also succeed via key #8.
+	stdout, stderr, code = env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "sh", "-c", `eval "$GIT_SSH_COMMAND target echo ok-git-key8"`)
+	if code != 0 || strings.TrimSpace(stdout) != "ok-git-key8" {
+		t.Fatalf("GIT_SSH_COMMAND run failed (code=%d) stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if approverAgent.ApprovedSignCount() < afterOpen+2 || defaultAgent.SignCount() != 0 {
+		t.Fatalf("unexpected signs after runs: approver=%d default=%d", approverAgent.ApprovedSignCount(), defaultAgent.SignCount())
+	}
+
+	// While approverAgent is approving, target-unlisted restricts ssh to key #1 via
+	// IdentitiesOnly yes; OpenSSH must NOT fall back to unlisted key #2 in approverAgent.
+	beforeUnlisted := approverAgent.ApprovedSignCount()
+	if stdout, _, code := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target-unlisted", "echo", "unlisted-escape"); code == 0 {
+		t.Fatalf("expected target-unlisted to fail under IdentitiesOnly yes, got stdout=%q", stdout)
+	}
+	if approverAgent.ApprovedSignCount() != beforeUnlisted || defaultAgent.SignCount() != 0 {
+		t.Fatalf("unexpected signs during IdentitiesOnly restriction test: approver=%d (want %d) default=%d", approverAgent.ApprovedSignCount(), beforeUnlisted, defaultAgent.SignCount())
+	}
+
+	// Reject signing at approverAgent: must fail non-zero and never fall back to
+	// sibling disk private key (key8) or defaultAgent.
+	beforeReject := approverAgent.SignCount()
+	approverAgent.SetReject(true)
+	if stdout, _, code := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "fallback"); code == 0 {
+		t.Fatalf("expected ssh run to fail on reject without sibling disk key fallback, got stdout=%q", stdout)
+	}
+	if stdout, _, code := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "sh", "-c", `eval "$GIT_SSH_COMMAND target echo fallback-git"`); code == 0 {
+		t.Fatalf("expected GIT_SSH_COMMAND run to fail on reject without sibling disk key fallback, got stdout=%q", stdout)
+	}
+	if approverAgent.SignCount() <= beforeReject || defaultAgent.SignCount() != 0 {
+		t.Fatalf("unexpected signs on reject: approver=%d default=%d", approverAgent.SignCount(), defaultAgent.SignCount())
+	}
+
+	if _, stderr, code = env.runCLI("close", taskID, "--state-dir", env.stateDir); code != 0 {
+		t.Fatalf("close failed (code=%d): %s", code, stderr)
+	}
+	waitForGone(t, filepath.Join(env.stateDir, taskID), 2*time.Second)
+	waitForGone(t, st.ForwardedSock, 2*time.Second)
 }

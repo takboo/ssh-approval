@@ -2,6 +2,9 @@ package approval
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -303,7 +306,36 @@ func TestSelectForwardedAgentRecoveryAndNearestSSHD(t *testing.T) {
 	}
 }
 
-func TestSSHGuardChecks(t *testing.T) {
+func generateValidEd25519PubLine(t *testing.T) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	wireStr := func(b []byte) []byte {
+		out := make([]byte, 4+len(b))
+		binary.BigEndian.PutUint32(out[:4], uint32(len(b)))
+		copy(out[4:], b)
+		return out
+	}
+	blob := append(wireStr([]byte("ssh-ed25519")), wireStr(pub)...)
+	return "ssh-ed25519 " + base64.StdEncoding.EncodeToString(blob) + " test@example\n"
+}
+
+func generateTruncatedEd25519PubLine() string {
+	var blob []byte
+	keyType := []byte("ssh-ed25519")
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], uint32(len(keyType)))
+	blob = append(blob, hdr[:]...)
+	blob = append(blob, keyType...)
+	binary.BigEndian.PutUint32(hdr[:], ed25519.PublicKeySize)
+	blob = append(blob, hdr[:]...)
+	blob = append(blob, 0x01) // declared 32 bytes, supplied only 1 byte
+	return "ssh-ed25519 " + base64.StdEncoding.EncodeToString(blob) + " truncated@example\n"
+}
+
+func TestSSHGuardIdentityAndProxyChecks(t *testing.T) {
 	root, err := os.MkdirTemp("/tmp", "sag-*")
 	if err != nil {
 		t.Fatalf("mkdirtemp: %v", err)
@@ -312,9 +344,137 @@ func TestSSHGuardChecks(t *testing.T) {
 
 	agentSock := filepath.Join(root, "s.guard.sshd.1000")
 	startTinyProbeAgent(t, agentSock)
+	validPubLine := generateValidEd25519PubLine(t)
+	truncatedPubLine := generateTruncatedEd25519PubLine()
+
+	validPub := filepath.Join(root, "valid.pub")
+	if err := os.WriteFile(validPub, []byte("# comment line\n\n"+validPubLine), 0o600); err != nil {
+		t.Fatalf("write valid.pub: %v", err)
+	}
 	diskKey := filepath.Join(root, "disk_key")
 	if err := os.WriteFile(diskKey, []byte("dummy"), 0o600); err != nil {
 		t.Fatalf("write dummy disk_key: %v", err)
+	}
+	privInPub := filepath.Join(root, "fake_priv.pub")
+	if err := os.WriteFile(privInPub, []byte("# dummy PRIVATE KEY marker\n"+validPubLine), 0o600); err != nil {
+		t.Fatalf("write fake_priv.pub: %v", err)
+	}
+	badBase64Pub := filepath.Join(root, "bad_b64.pub")
+	if err := os.WriteFile(badBase64Pub, []byte("ssh-ed25519 !!!not-base64!!! test@example\n"), 0o600); err != nil {
+		t.Fatalf("write bad_b64.pub: %v", err)
+	}
+	badWirePub := filepath.Join(root, "bad_wire.pub")
+	if err := os.WriteFile(badWirePub, []byte("ssh-ed25519 "+base64.StdEncoding.EncodeToString([]byte("not-a-valid-wire-blob"))+" test@example\n"), 0o600); err != nil {
+		t.Fatalf("write bad_wire.pub: %v", err)
+	}
+	truncPub := filepath.Join(root, "trunc.pub")
+	if err := os.WriteFile(truncPub, []byte(truncatedPubLine), 0o600); err != nil {
+		t.Fatalf("write trunc.pub: %v", err)
+	}
+	mixedPub := filepath.Join(root, "mixed.pub")
+	if err := os.WriteFile(mixedPub, []byte(validPubLine+truncatedPubLine), 0o600); err != nil {
+		t.Fatalf("write mixed.pub: %v", err)
+	}
+	knownHostsPub := filepath.Join(root, "known_hosts.pub")
+	if err := os.WriteFile(knownHostsPub, []byte("ssh-ed25519 "+validPubLine), 0o600); err != nil {
+		t.Fatalf("write known_hosts.pub: %v", err)
+	}
+	tabPub := filepath.Join(root, "tab.pub")
+	if err := os.WriteFile(tabPub, []byte(strings.ReplaceAll(validPubLine, " ", "\t")), 0o600); err != nil {
+		t.Fatalf("write tab.pub: %v", err)
+	}
+	nbspPub := filepath.Join(root, "nbsp.pub")
+	if err := os.WriteFile(nbspPub, []byte(strings.Replace(validPubLine, " ", "\u00a0", 1)), 0o600); err != nil {
+		t.Fatalf("write nbsp.pub: %v", err)
+	}
+	crlfPub := filepath.Join(root, "crlf.pub")
+	if err := os.WriteFile(crlfPub, []byte("# comment\r\n"+strings.TrimSuffix(validPubLine, "\n")+"\r\n"), 0o600); err != nil {
+		t.Fatalf("write crlf.pub: %v", err)
+	}
+	leadingCRPub := filepath.Join(root, "leading_cr.pub")
+	if err := os.WriteFile(leadingCRPub, []byte("\r"+validPubLine), 0o600); err != nil {
+		t.Fatalf("write leading_cr.pub: %v", err)
+	}
+	embeddedCRPub := filepath.Join(root, "embedded_cr.pub")
+	if err := os.WriteFile(embeddedCRPub, []byte(strings.Replace(validPubLine, " test@example", "\rgarbage test@example", 1)), 0o600); err != nil {
+		t.Fatalf("write embedded_cr.pub: %v", err)
+	}
+	symlinkPub := filepath.Join(root, "link.pub")
+	if err := os.Symlink(validPub, symlinkPub); err != nil {
+		t.Fatalf("symlink link.pub: %v", err)
+	}
+	subDir := filepath.Join(root, "real", "sub")
+	if err := os.MkdirAll(subDir, 0o700); err != nil {
+		t.Fatalf("mkdir real/sub: %v", err)
+	}
+	symlinkDir := filepath.Join(root, "symdir")
+	if err := os.Symlink(subDir, symlinkDir); err != nil {
+		t.Fatalf("symlink symdir: %v", err)
+	}
+	dotDotPub := symlinkDir + "/../valid.pub"
+	fifoPub := filepath.Join(root, "fifo.pub")
+	if err := syscall.Mkfifo(fifoPub, 0o600); err != nil {
+		t.Fatalf("mkfifo fifo.pub: %v", err)
+	}
+	pctPub := filepath.Join(root, "key_%r.pub")
+	if err := os.WriteFile(pctPub, []byte(validPubLine), 0o600); err != nil {
+		t.Fatalf("write pct pub: %v", err)
+	}
+	dollarPub := filepath.Join(root, "key_$USER.pub")
+	if err := os.WriteFile(dollarPub, []byte(validPubLine), 0o600); err != nil {
+		t.Fatalf("write dollar pub: %v", err)
+	}
+
+	// Valid regular .pub file with IdentitiesOnly yes is accepted.
+	validArgs := append(antiFallbackSSHOptions(agentSock),
+		"-F", "/dev/null",
+		"-o", "IdentityFile="+validPub,
+		"-o", "IdentitiesOnly=yes",
+		"guarded", "true",
+	)
+	if err := validateGuardedSSH(context.Background(), validArgs, agentSock); err != nil {
+		t.Fatalf("expected valid .pub with IdentitiesOnly yes to pass: %v", err)
+	}
+	tabArgs := append(antiFallbackSSHOptions(agentSock),
+		"-F", "/dev/null",
+		"-o", "IdentityFile="+tabPub,
+		"-o", "IdentitiesOnly=yes",
+		"guarded", "true",
+	)
+	if err := validateGuardedSSH(context.Background(), tabArgs, agentSock); err != nil {
+		t.Fatalf("expected ASCII tab-separated .pub to pass: %v", err)
+	}
+	crlfArgs := append(antiFallbackSSHOptions(agentSock),
+		"-F", "/dev/null",
+		"-o", "IdentityFile="+crlfPub,
+		"-o", "IdentitiesOnly=yes",
+		"guarded", "true",
+	)
+	if err := validateGuardedSSH(context.Background(), crlfArgs, agentSock); err != nil {
+		t.Fatalf("expected CRLF .pub to pass: %v", err)
+	}
+
+	// Multiline remote commands must remain accepted (both direct and after --).
+	multilineArgs := append(antiFallbackSSHOptions(agentSock),
+		"-F", "/dev/null",
+		"guarded", "echo a\necho b",
+	)
+	if err := validateGuardedSSH(context.Background(), multilineArgs, agentSock); err != nil {
+		t.Fatalf("expected multiline remote command to pass: %v", err)
+	}
+	multilineAfterSep := append(antiFallbackSSHOptions(agentSock),
+		"-F", "/dev/null",
+		"--", "guarded", "echo a\necho b",
+	)
+	if err := validateGuardedSSH(context.Background(), multilineAfterSep, agentSock); err != nil {
+		t.Fatalf("expected multiline remote command after -- to pass: %v", err)
+	}
+	multilineAfterPostDestOpt := append(antiFallbackSSHOptions(agentSock),
+		"-F", "/dev/null",
+		"guarded", "-p", "22", "echo a\necho b",
+	)
+	if err := validateGuardedSSH(context.Background(), multilineAfterPostDestOpt, agentSock); err != nil {
+		t.Fatalf("expected post-destination options with multiline remote command to pass: %v", err)
 	}
 
 	base := func(extra ...string) []string {
@@ -323,12 +483,39 @@ func TestSSHGuardChecks(t *testing.T) {
 		args = append(args, "-F", "/dev/null", "guarded", "true")
 		return args
 	}
+	withIdentityOpt := func(val string) []string {
+		args := append([]string{}, antiFallbackSSHOptions(agentSock)...)
+		args = append(args, "-F", "/dev/null", "-o", "IdentityFile="+val, "guarded", "true")
+		return args
+	}
 	cases := []struct {
 		name string
 		args []string
 		want string
 	}{
-		{"explicit IdentityFile", append(antiFallbackSSHOptions(agentSock), "-F", "/dev/null", "-i", diskKey, "guarded", "true"), "IdentityFile"},
+		{"explicit private IdentityFile", append(antiFallbackSSHOptions(agentSock), "-F", "/dev/null", "-i", diskKey, "guarded", "true"), "IdentityFile"},
+		{"pub containing PRIVATE KEY", withIdentityOpt(privInPub), "IdentityFile"},
+		{"malformed base64 .pub", withIdentityOpt(badBase64Pub), "IdentityFile"},
+		{"malformed wire blob .pub", withIdentityOpt(badWirePub), "IdentityFile"},
+		{"truncated ed25519 .pub", withIdentityOpt(truncPub), "IdentityFile"},
+		{"mixed valid and truncated .pub", withIdentityOpt(mixedPub), "IdentityFile"},
+		{"known_hosts duplicated-alg .pub", withIdentityOpt(knownHostsPub), "IdentityFile"},
+		{"unicode NBSP .pub", withIdentityOpt(nbspPub), "IdentityFile"},
+		{"leading CR .pub content", withIdentityOpt(leadingCRPub), "IdentityFile"},
+		{"embedded CR .pub content", withIdentityOpt(embeddedCRPub), "IdentityFile"},
+		{"symlink .pub", withIdentityOpt(symlinkPub), "IdentityFile"},
+		{"dotdot traversal .pub", withIdentityOpt(dotDotPub), "IdentityFile"},
+		{"tilde dotdot traversal .pub", withIdentityOpt("~/sub/../valid.pub"), "IdentityFile"},
+		{"percent token .pub", withIdentityOpt(pctPub), "IdentityFile"},
+		{"dollar token .pub", withIdentityOpt(dollarPub), "IdentityFile"},
+		{"trailing space .pub", withIdentityOpt(`"` + validPub + ` "`), "IdentityFile"},
+		{"trailing CR .pub", withIdentityOpt(`"` + validPub + "\r" + `"`), "CR or LF"},
+		{"embedded newline .pub", withIdentityOpt(validPub + "\nfoo"), "CR or LF"},
+		{"embedded newline with space .pub", withIdentityOpt(validPub + "\nfoo bar"), "CR or LF"},
+		{"attached -o embedded newline .pub", append(antiFallbackSSHOptions(agentSock), "-F", "/dev/null", "-oIdentityFile="+validPub+"\nfoo bar", "guarded", "true"), "CR or LF"},
+		{"post-destination -o embedded newline .pub", append(antiFallbackSSHOptions(agentSock), "-F", "/dev/null", "guarded", "-o", "IdentityFile="+validPub+"\nfoo bar", "true"), "CR or LF"},
+		{"newline in destination", append(antiFallbackSSHOptions(agentSock), "-F", "/dev/null", "bad\nhost", "true"), "CR or LF"},
+		{"newline in destination after --", append(antiFallbackSSHOptions(agentSock), "-F", "/dev/null", "--", "bad\nhost", "true"), "CR or LF"},
 		{"active ProxyCommand", base("-o", "ProxyCommand=ssh jump -W %h:%p"), "ProxyCommand"},
 		{"active PKCS11Provider", base("-o", "PKCS11Provider=/usr/lib/pkcs11.so"), "PKCS11Provider"},
 		{"active ForkAfterAuthentication", base("-o", "ForkAfterAuthentication=yes"), "ForkAfterAuthentication"},
@@ -341,5 +528,53 @@ func TestSSHGuardChecks(t *testing.T) {
 				t.Fatalf("validateGuardedSSH(%s) = %v, want substring %q", tc.name, err, tc.want)
 			}
 		})
+	}
+
+	// FIFO .pub must fail promptly without blocking.
+	t.Run("fifo .pub", func(t *testing.T) {
+		done := make(chan error, 1)
+		go func() {
+			done <- validateGuardedSSH(context.Background(), withIdentityOpt(fifoPub), agentSock)
+		}()
+		select {
+		case err := <-done:
+			if err == nil || !strings.Contains(err.Error(), "IdentityFile") {
+				t.Fatalf("validateGuardedSSH(fifo .pub) = %v, want IdentityFile error", err)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("validateGuardedSSH hung on FIFO .pub")
+		}
+	})
+
+	// Tilde expansion with clean homeDir succeeds, while tokens/control chars/.. in homeDir are rejected.
+	if err := verifyPublicKeyOnlyIdentityFileWithHome(context.Background(), "~/valid.pub", root); err != nil {
+		t.Fatalf("expected ~/valid.pub under clean homeDir to pass: %v", err)
+	}
+	for _, badHome := range []string{
+		filepath.Join(root, "home_%r"),
+		filepath.Join(root, "home_$USER"),
+		filepath.Join(root, "home\r"),
+		root + "/a/../b",
+	} {
+		if err := verifyPublicKeyOnlyIdentityFileWithHome(context.Background(), "~/valid.pub", badHome); err == nil || !strings.Contains(err.Error(), "expanded path") {
+			t.Errorf("expected ~/valid.pub with unsafe homeDir %q to fail expanded path check, got %v", badHome, err)
+		}
+	}
+
+	// Direct verifyPublicKeyOnlyIdentityFile checks for control chars, whitespace, and '..' traversal.
+	for _, bad := range []string{
+		validPub + " ",
+		" " + validPub,
+		validPub + "\r",
+		validPub + "\nfoo",
+		validPub + "\nfoo bar",
+		validPub + "\t",
+		validPub + "\x00",
+		dotDotPub,
+		"~/sub/../valid.pub",
+	} {
+		if err := verifyPublicKeyOnlyIdentityFile(context.Background(), bad); err == nil {
+			t.Errorf("expected verifyPublicKeyOnlyIdentityFile(%q) to fail", bad)
+		}
 	}
 }

@@ -5,16 +5,31 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
+	"os/user"
+	"path/filepath"
 	"strings"
+	"syscall"
 )
+
+const (
+	maxIdentityPubFileSize = 64 * 1024
+	sshFlagsWithArg        = "BbcDEeFIiJLlmOoPpQRSWw"
+)
+
+var allowedPubKeyPrefixes = []string{
+	"ssh-",
+	"ecdsa-sha2-",
+	"sk-ssh-",
+	"sk-ecdsa-",
+}
 
 func antiFallbackSSHOptions(agentSock string) []string {
 	return []string{
 		"-o", "IdentityAgent=" + agentSock,
 		"-o", "IdentityFile=none",
-		"-o", "IdentitiesOnly=no",
 		"-o", "ControlMaster=no",
 		"-o", "ControlPath=none",
 		"-o", "ControlPersist=no",
@@ -60,7 +75,53 @@ func callerHasSSHConfigFlag(args []string) bool {
 	return false
 }
 
+func validateSSHArgControlChars(sshArgs []string) error {
+	for _, arg := range sshArgs {
+		if strings.IndexByte(arg, 0) >= 0 {
+			return errors.New("ssh arguments must not contain NUL bytes")
+		}
+	}
+	seenDest := false
+	for i := 0; i < len(sshArgs); i++ {
+		arg := sshArgs[i]
+		if arg == "--" {
+			if !seenDest && i+1 < len(sshArgs) && strings.ContainsAny(sshArgs[i+1], "\r\n") {
+				return errors.New("ssh option or destination must not contain CR or LF")
+			}
+			return nil
+		}
+		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			if !seenDest {
+				if strings.ContainsAny(arg, "\r\n") {
+					return errors.New("ssh option or destination must not contain CR or LF")
+				}
+				seenDest = true
+				continue
+			}
+			return nil
+		}
+		if strings.ContainsAny(arg, "\r\n") {
+			return errors.New("ssh option or destination must not contain CR or LF")
+		}
+		for j := 1; j < len(arg); j++ {
+			if strings.IndexByte(sshFlagsWithArg, arg[j]) >= 0 {
+				if j+1 == len(arg) && i+1 < len(sshArgs) {
+					i++
+					if strings.ContainsAny(sshArgs[i], "\r\n") {
+						return errors.New("ssh option argument must not contain CR or LF")
+					}
+				}
+				break
+			}
+		}
+	}
+	return nil
+}
+
 func parseSSHConfigG(ctx context.Context, sshArgs, env []string) (map[string]string, []string, error) {
+	if err := validateSSHArgControlChars(sshArgs); err != nil {
+		return nil, nil, err
+	}
 	checkArgs := make([]string, 0, len(sshArgs)+1)
 	checkArgs = append(checkArgs, "-G")
 	checkArgs = append(checkArgs, sshArgs...)
@@ -74,17 +135,18 @@ func parseSSHConfigG(ctx context.Context, sshArgs, env []string) (map[string]str
 		return nil, nil, fmt.Errorf("ssh -G preflight failed: %s", sanitizeCommandError(err, stderr.String()))
 	}
 
+	out := bytes.TrimSuffix(stdout.Bytes(), []byte("\n"))
+	if len(out) == 0 {
+		return nil, nil, errors.New("ssh -G returned empty configuration")
+	}
 	single := make(map[string]string)
 	var identityFiles []string
 	// Split strictly on '\n' so trailing '\r' inside IdentityFile is preserved.
-	for _, rawLine := range bytes.Split(stdout.Bytes(), []byte("\n")) {
+	for _, rawLine := range bytes.Split(out, []byte("\n")) {
 		line := string(rawLine)
-		if strings.TrimSpace(line) == "" {
-			continue
-		}
 		key, val, ok := strings.Cut(line, " ")
-		if !ok {
-			continue
+		if !ok || strings.TrimSpace(key) == "" {
+			return nil, nil, fmt.Errorf("unexpected ssh -G output line %q", line)
 		}
 		key = strings.ToLower(strings.TrimSpace(key))
 		if key == "identityfile" {
@@ -172,10 +234,162 @@ func validateGuardedSSHWithForward(ctx context.Context, sshArgs []string, expect
 	if !isSSHTrue(single["pubkeyauthentication"]) {
 		return fmt.Errorf("resolved PubkeyAuthentication %q is not enabled", single["pubkeyauthentication"])
 	}
-	if len(identityFiles) != 1 || identityFiles[0] != "none" {
-		return fmt.Errorf("unsafe resolved IdentityFile entries %q: must be strictly 'none' for agent-only auth", identityFiles)
+	if len(identityFiles) == 0 {
+		return errors.New("unsafe resolved IdentityFile list: empty")
+	}
+	for _, entry := range identityFiles {
+		if entry == "none" {
+			continue
+		}
+		if err := verifyPublicKeyOnlyIdentityFile(ctx, entry); err != nil {
+			return fmt.Errorf("unsafe resolved IdentityFile %q: %w", entry, err)
+		}
 	}
 	return nil
+}
+
+func validateIdentityPathChars(p string) error {
+	if p == "" || strings.TrimSpace(p) != p {
+		return errors.New("must not be empty or have leading/trailing whitespace")
+	}
+	for i := 0; i < len(p); i++ {
+		if p[i] < 0x20 || p[i] == 0x7f {
+			return errors.New("must not contain control characters")
+		}
+	}
+	if strings.ContainsAny(p, "%$") {
+		return errors.New("must not contain token or variable expansions")
+	}
+	if hasDotDotComponent(p) {
+		return errors.New("must not contain '..' path components")
+	}
+	return nil
+}
+
+func verifyPublicKeyOnlyIdentityFile(ctx context.Context, rawPath string) error {
+	return verifyPublicKeyOnlyIdentityFileWithHome(ctx, rawPath, "")
+}
+
+func verifyPublicKeyOnlyIdentityFileWithHome(ctx context.Context, rawPath, homeDir string) error {
+	if err := validateIdentityPathChars(rawPath); err != nil {
+		return err
+	}
+	if !strings.HasSuffix(rawPath, ".pub") {
+		return errors.New("must be a .pub public key file")
+	}
+
+	p := rawPath
+	if strings.HasPrefix(p, "~/") {
+		if homeDir == "" {
+			u, err := user.Current()
+			if err != nil || u.HomeDir == "" {
+				return fmt.Errorf("resolve home directory: %v", err)
+			}
+			homeDir = u.HomeDir
+		}
+		p = strings.TrimRight(homeDir, "/") + "/" + p[2:]
+		if err := validateIdentityPathChars(p); err != nil {
+			return fmt.Errorf("expanded path %w", err)
+		}
+	}
+	if !filepath.IsAbs(p) {
+		return errors.New("must resolve to an absolute path")
+	}
+
+	fiLink, err := os.Lstat(p)
+	if err != nil {
+		return fmt.Errorf("stat public key file: %w", err)
+	}
+	if fiLink.Mode()&os.ModeSymlink != 0 || !fiLink.Mode().IsRegular() {
+		return errors.New("must be a regular non-symlink file")
+	}
+
+	f, err := os.OpenFile(p, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return fmt.Errorf("open public key file: %w", err)
+	}
+	defer f.Close()
+
+	fi, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("fstat public key file: %w", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return errors.New("must be a regular file")
+	}
+	if fi.Size() <= 0 || fi.Size() > maxIdentityPubFileSize {
+		return fmt.Errorf("size %d out of allowed range (1..%d)", fi.Size(), maxIdentityPubFileSize)
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxIdentityPubFileSize+1))
+	if err != nil {
+		return fmt.Errorf("read public key file: %w", err)
+	}
+	if len(data) == 0 || len(data) > maxIdentityPubFileSize {
+		return fmt.Errorf("size %d out of allowed range (1..%d)", len(data), maxIdentityPubFileSize)
+	}
+	if bytes.Contains(data, []byte("PRIVATE KEY")) {
+		return errors.New("contains PRIVATE KEY material")
+	}
+
+	var pubLines []string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSuffix(line, "\r")
+		for i := 0; i < len(line); i++ {
+			if (line[i] < 0x20 && line[i] != '\t') || line[i] == 0x7f {
+				return errors.New("contains control characters")
+			}
+		}
+		trimmed := strings.Trim(line, " \t")
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		fields := strings.FieldsFunc(trimmed, func(r rune) bool { return r == ' ' || r == '\t' })
+		if len(fields) < 2 || !hasAllowedPubKeyPrefix(fields[0]) {
+			return errors.New("contains non-public-key content")
+		}
+		pubLines = append(pubLines, fields[0]+" "+fields[1])
+	}
+	if len(pubLines) == 0 {
+		return errors.New("contains no OpenSSH public keys")
+	}
+
+	cmd := exec.CommandContext(ctx, "ssh-keygen", "-l", "-f", "-")
+	cmd.Stdin = strings.NewReader(strings.Join(pubLines, "\n") + "\n")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("invalid OpenSSH public key: %s", sanitizeCommandError(err, stderr.String()))
+	}
+	validCount := 0
+	for _, line := range strings.Split(stdout.String(), "\n") {
+		if strings.TrimSpace(line) != "" {
+			validCount++
+		}
+	}
+	if validCount != len(pubLines) {
+		return fmt.Errorf("contains %d valid OpenSSH public keys out of %d key lines", validCount, len(pubLines))
+	}
+	return nil
+}
+
+func hasDotDotComponent(p string) bool {
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func hasAllowedPubKeyPrefix(keyType string) bool {
+	for _, prefix := range allowedPubKeyPrefixes {
+		if strings.HasPrefix(keyType, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // validateTriggerSSH preflights the executor->approver trigger ssh invocation
