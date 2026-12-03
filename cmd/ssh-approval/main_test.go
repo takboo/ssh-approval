@@ -39,3 +39,33 @@ func TestCLI(t *testing.T) {
 		})
 	}
 }
+
+func TestSubcommandUsageErrors(t *testing.T) {
+	tests := []struct {
+		name string
+		args []string
+		code int
+	}{
+		{"open exceeds max ttl", []string{"open", "--via", "approver", "--host", "target", "--ttl", "31m"}, 1},
+		{"open zero ttl", []string{"open", "--via", "approver", "--host", "target", "--ttl", "0s"}, 1},
+		{"open missing via", []string{"open", "--host", "target"}, 1},
+		{"run missing separator", []string{"run", "t-0123456789abcdef", "echo", "hi"}, 2},
+		{"run missing task id", []string{"run", "--", "echo", "hi"}, 2},
+		{"close missing task id", []string{"close"}, 2},
+		{"close traversal task id", []string{"close", "../victim"}, 1},
+		{"approve missing args", []string{"approve"}, 1},
+		{"receive missing args", []string{"receive"}, 1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr strings.Builder
+			got := run(tc.args, &stdout, &stderr)
+			if got != tc.code {
+				t.Errorf("run(%v) = %d, want %d (stderr=%q)", tc.args, got, tc.code, stderr.String())
+			}
+			if stderr.Len() == 0 {
+				t.Errorf("expected error output on stderr for %v", tc.args)
+			}
+		})
+	}
+}

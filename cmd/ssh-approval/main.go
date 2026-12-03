@@ -1,20 +1,39 @@
 package main
 
 import (
+	"context"
+	"flag"
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"ssh-approval/internal/approval"
 )
 
 var version = "dev"
 
-const usage = `Usage: ssh-approval [--help | --version]
+const usage = `Usage: ssh-approval <command> [options]
 
-  -h, --help           Show this help
-      --version        Print the version (also: ssh-approval version)
+Commands:
+  open      Trigger approver callback and open a task-scoped agent session
+  run       Run a command bound to an open task's forwarded SSH agent
+  close     Close a task and clean up its forwarded session and state
+  approve   Approver forced-command helper (validates trigger and calls back)
+  receive   Executor callback helper (verifies token and holds forwarded agent)
+  version   Print the version (also: --version)
+  help      Show this help (also: -h, --help)
 `
 
 func run(args []string, stdout, stderr io.Writer) int {
+	return runWithContext(context.Background(), args, os.Stdin, stdout, stderr)
+}
+
+func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
 		fmt.Fprint(stdout, usage)
 		return 0
@@ -29,10 +48,240 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return 0
 		}
 	}
-	fmt.Fprintln(stderr, "Invalid arguments. Run ssh-approval --help for usage.")
-	return 2
+
+	switch args[0] {
+	case "open":
+		return runOpen(ctx, args[1:], stdout, stderr)
+	case "run":
+		return runExec(ctx, args[1:], stdin, stdout, stderr)
+	case "close":
+		return runClose(ctx, args[1:], stdout, stderr)
+	case "approve":
+		return runApprove(ctx, args[1:], stderr)
+	case "receive":
+		return runReceive(ctx, args[1:], stderr)
+	case "ssh-exec":
+		return runSSHExec(ctx, args[1:], stdin, stdout, stderr)
+	default:
+		fmt.Fprintln(stderr, "Invalid arguments. Run ssh-approval --help for usage.")
+		return 2
+	}
+}
+
+func runOpen(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("open", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var opts approval.OpenOptions
+	fs.StringVar(&opts.Via, "via", "", "approver SSH host alias")
+	fs.StringVar(&opts.Host, "host", "", "target SSH host alias")
+	fs.StringVar(&opts.SSHConfig, "ssh-config", "", "path to SSH config file")
+	fs.StringVar(&opts.StateDir, "state-dir", "", "task state directory")
+	fs.DurationVar(&opts.TTL, "ttl", approval.DefaultTTL, "hard task lifetime (<= 30m)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "open: unexpected positional arguments")
+		return 2
+	}
+	ttlSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "ttl" {
+			ttlSet = true
+		}
+	})
+	if ttlSet {
+		if err := approval.ValidateTTL(opts.TTL); err != nil {
+			fmt.Fprintf(stderr, "open: %v\n", err)
+			return 1
+		}
+	}
+	taskID, err := approval.Open(ctx, opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "open: %v\n", err)
+		return 1
+	}
+	fmt.Fprintln(stdout, taskID)
+	return 0
+}
+
+func runExec(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	sep := slices.Index(args, "--")
+	if sep < 0 || sep+1 >= len(args) {
+		fmt.Fprintln(stderr, "run: usage: ssh-approval run <taskID> [--state-dir <path>] [--ssh-config <path>] -- <program> [args...]")
+		return 2
+	}
+	before := args[:sep]
+	cmdPart := args[sep+1:]
+
+	var opts approval.RunOptions
+	var positional []string
+	for i := 0; i < len(before); i++ {
+		arg := before[i]
+		switch {
+		case arg == "--state-dir":
+			if i+1 >= len(before) {
+				fmt.Fprintln(stderr, "run: --state-dir requires a value")
+				return 2
+			}
+			i++
+			opts.StateDir = before[i]
+		case strings.HasPrefix(arg, "--state-dir="):
+			opts.StateDir = strings.TrimPrefix(arg, "--state-dir=")
+		case arg == "--ssh-config":
+			if i+1 >= len(before) {
+				fmt.Fprintln(stderr, "run: --ssh-config requires a value")
+				return 2
+			}
+			i++
+			opts.SSHConfig = before[i]
+		case strings.HasPrefix(arg, "--ssh-config="):
+			opts.SSHConfig = strings.TrimPrefix(arg, "--ssh-config=")
+		case len(arg) > 0 && arg[0] == '-':
+			fmt.Fprintf(stderr, "run: unknown flag %q\n", arg)
+			return 2
+		default:
+			positional = append(positional, arg)
+		}
+	}
+	if len(positional) != 1 {
+		fmt.Fprintln(stderr, "run: exactly one <taskID> is required before --")
+		return 2
+	}
+	opts.TaskID = positional[0]
+	opts.Program = cmdPart[0]
+	opts.Args = cmdPart[1:]
+	opts.Stdin = stdin
+	opts.Stdout = stdout
+	opts.Stderr = stderr
+
+	code, err := approval.Run(ctx, opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "run: %v\n", err)
+	}
+	return code
+}
+
+func runSSHExec(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	sep := slices.Index(args, "--")
+	if sep < 0 || sep+1 >= len(args) {
+		fmt.Fprintln(stderr, "ssh-exec: missing ssh arguments after --")
+		return 2
+	}
+	before := args[:sep]
+	sshPart := args[sep+1:]
+
+	fs := flag.NewFlagSet("ssh-exec", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var opts approval.SSHExecOptions
+	fs.StringVar(&opts.TaskID, "task", "", "active task ID")
+	fs.StringVar(&opts.StateDir, "state-dir", "", "task state directory")
+	fs.StringVar(&opts.SSHConfig, "ssh-config", "", "path to SSH config file")
+	if err := fs.Parse(before); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "ssh-exec: unexpected positional arguments")
+		return 2
+	}
+	opts.Args = sshPart
+	opts.Stdin = stdin
+	opts.Stdout = stdout
+	opts.Stderr = stderr
+
+	code, err := approval.SSHExec(ctx, opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "ssh-exec: %v\n", err)
+	}
+	return code
+}
+
+func runClose(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	var opts approval.CloseOptions
+	var positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--state-dir":
+			if i+1 >= len(args) {
+				fmt.Fprintln(stderr, "close: --state-dir requires a value")
+				return 2
+			}
+			i++
+			opts.StateDir = args[i]
+		case strings.HasPrefix(arg, "--state-dir="):
+			opts.StateDir = strings.TrimPrefix(arg, "--state-dir=")
+		case len(arg) > 0 && arg[0] == '-':
+			fmt.Fprintf(stderr, "close: unknown flag %q\n", arg)
+			return 2
+		default:
+			positional = append(positional, arg)
+		}
+	}
+	if len(positional) != 1 {
+		fmt.Fprintln(stderr, "close: usage: ssh-approval close <taskID> [--state-dir <path>]")
+		return 2
+	}
+	opts.TaskID = positional[0]
+
+	res, err := approval.Close(ctx, opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "close: %v\n", err)
+		return 1
+	}
+	if res.AlreadyAbsent {
+		fmt.Fprintf(stdout, "task %s is already closed or does not exist\n", opts.TaskID)
+	}
+	return 0
+}
+
+func runApprove(ctx context.Context, args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("approve", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var opts approval.ApproveOptions
+	fs.StringVar(&opts.To, "to", "", "executor SSH host alias")
+	fs.StringVar(&opts.Agent, "agent", "", "approver SSH agent Unix socket")
+	fs.StringVar(&opts.SSHConfig, "ssh-config", "", "path to SSH config file")
+	fs.StringVar(&opts.RemoteBin, "remote-bin", "ssh-approval", "remote ssh-approval binary path")
+	fs.StringVar(&opts.StateDir, "state-dir", "", "optional remote state directory")
+	fs.DurationVar(&opts.Timeout, "timeout", 20*time.Second, "callback readiness timeout")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "approve: unexpected positional arguments")
+		return 2
+	}
+	if err := approval.Approve(ctx, opts); err != nil {
+		fmt.Fprintf(stderr, "approve: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func runReceive(ctx context.Context, args []string, stderr io.Writer) int {
+	fs := flag.NewFlagSet("receive", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var opts approval.ReceiveOptions
+	fs.StringVar(&opts.TaskID, "task", "", "pending task ID")
+	fs.StringVar(&opts.Token, "token", "", "callback verification token")
+	fs.StringVar(&opts.StateDir, "state-dir", "", "task state directory")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() != 0 {
+		fmt.Fprintln(stderr, "receive: unexpected positional arguments")
+		return 2
+	}
+	if err := approval.Receive(ctx, opts); err != nil {
+		fmt.Fprintf(stderr, "receive: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Stdout, os.Stderr))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	os.Exit(runWithContext(ctx, os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 }

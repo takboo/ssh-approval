@@ -1,6 +1,6 @@
 # 双向 SSH 签名转发的 Go 实施计划
 
-**状态：已立项，当前交付为工程骨架。** 两台 Mac 安装同一个 Go CLI，可在某个任务中分别担任执行端和审批端。本人在审批端操作现有 Bitwarden SSH agent。执行任务的一端应能按需发起连接，免去为点击弹窗而远程控制桌面。
+**状态：进行中，已完成第一个本地切片（Go CLI + 本机 OpenSSH 回环自动化验证）。** 两台 Mac 安装同一个 Go CLI，可在某个任务中分别担任执行端和审批端。本人在审批端操作现有 Bitwarden SSH agent。执行任务的一端应能按需发起连接，免去为点击弹窗而远程控制桌面。
 
 ## 新会话从这里开始
 
@@ -43,6 +43,17 @@ ssh-approval close <任务ID>
 在本机准备两个可区分的临时 agent，模拟本地默认 agent 和审批端。先写一条通过 CLI 执行的失败用例：打开一个任务，为同一 ID 连续执行两次测试签名，再关闭并尝试第三次。成功标准是两次请求都进入选定 agent，关闭后的请求失败，默认 agent 收到零次签名，自己的临时资源已回收。
 
 从这里补最少的 Go 代码，使 `open → run → close` 通过。对同一入口补上审批端拒绝和中途断线两条路径，检查非零退出和本地 agent 的调用次数；两个任务同时存在时，关闭其一仍应能运行另一个。测试控制用的 agent 模拟响应即可，签名转发由 OpenSSH 承担。随后替换为两台真实 Mac，再独立验证另一个方向。
+
+**本地自动化验证记录（非真机/非人工验收）：** 已通过 `mise exec -- go test -race -timeout 120s ./...` 与 `mise run check` 在本机 macOS 上使用真实 OpenSSH（`ssh` + 三个非特权 `127.0.0.1` 回环 `sshd`）与两个可区分的纯标准库 Ed25519 模拟 SSH agent 验证以下 Go CLI 场景：
+
+- `open → run #1 → run #2 → close → run #3`（含 `GIT_SSH_COMMAND` 经内部 `ssh-exec` 预检）：两次 `ssh` 与 `GIT_SSH_COMMAND` 业务签名均进入审批端模拟 agent，本地默认 agent 签名次数为 `0`；`close` 后任务目录、可撤销任务代理 socket（`a.sock`）与转发 socket 均被清理，重复 `close` 幂等返回 0，关闭后 `run` 非零失败。
+- 等待审批期间主动关闭：`run -- ssh` 在审批端模拟 agent 挂起等待签名期间执行 `close`，`a.sock` 代理立即断开连接并清理任务目录与转发 socket，随后放行挂起签名响应后该 `run -- ssh` 非零失败且本地默认 agent 签名次数为 `0`。
+- 审批端拒绝签名与策略防回退：业务拒绝时目标侧授权了本地默认 agent，拒绝后 `run` 非零退出且本地默认 agent 签名次数为 `0`（允许后同一有效任务可继续发起新认证）；配置显式 `IdentityFile <磁盘私钥>`（直连 `ssh` 与 `GIT_SSH_COMMAND`）及调用方传入活跃 ControlMaster `-S <socket>`（含 `-S " none "`）均在 `ssh -G` 预检阶段被拒绝，单测另验证 `ProxyCommand`、`PKCS11Provider` 与 `ForkAfterAuthentication` 拒绝规则；`open` 阶段被拒绝后自动清理待处理任务目录。
+- 中途断线（终止回连 `ssh` 进程或关闭审批端模拟 agent）：后续 `run` 非零失败、默认 agent 签名次数为 `0`，回连断开或 `ping` 探测到失效 agent 后任务被撤销并回收任务目录与转发 socket。
+- 并发双任务：关闭任务 1 后任务 1 失败并清理，任务 2 仍可通过指定 agent 完成签名。
+- 硬到期（`--ttl 5s` / `-race` 下 `10s`）：到期前 `run` 成功且不续期，到期后自动回收并在后续 `run` 返回非零失败；`--ttl 0s`/`< 1s`/`31m`、TTL 溢出值、仅查最近一层 `sshd`（不回溯外层 SSH 会话）、祖先 `sshd` 探测不可用、路径穿越、FIFO `state.json` 不阻塞、符号链接目录/`state.json`/临时文件、残留活跃转发 socket 与目录内非预期文件均被拒绝且保留现场。
+
+以上仅覆盖本机回环自动化证据；下表中的两台真机双向链路、人工弹窗与 Herdr 重连均保持 `待测` / `待人工`。
 
 ## 验收与退役
 

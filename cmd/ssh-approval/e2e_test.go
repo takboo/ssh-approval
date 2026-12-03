@@ -1,0 +1,964 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+const (
+	sshAgentFailure           byte = 5
+	sshAgentRequestIdentities byte = 11
+	sshAgentIdentitiesAnswer  byte = 12
+	sshAgentSignRequest       byte = 13
+	sshAgentSignResponse      byte = 14
+)
+
+var (
+	builtBinOnce sync.Once
+	builtBinPath string
+	builtBinErr  error
+)
+
+func getCompiledCLI(t *testing.T) string {
+	t.Helper()
+	builtBinOnce.Do(func() {
+		dir, err := os.MkdirTemp("/tmp", "sab-*")
+		if err != nil {
+			builtBinErr = err
+			return
+		}
+		bin := filepath.Join(dir, "ssh-approval")
+		buildArgs := []string{"build"}
+		if cliRaceEnabled {
+			buildArgs = append(buildArgs, "-race")
+		}
+		buildArgs = append(buildArgs, "-o", bin, ".")
+		cmd := exec.Command("go", buildArgs...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			builtBinErr = fmt.Errorf("go build: %w\n%s", err, out)
+			return
+		}
+		builtBinPath = bin
+	})
+	if builtBinErr != nil {
+		t.Fatalf("compile ssh-approval CLI: %v", builtBinErr)
+	}
+	return builtBinPath
+}
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if builtBinPath != "" {
+		_ = os.RemoveAll(filepath.Dir(builtBinPath))
+	}
+	os.Exit(code)
+}
+
+type mockSSHAgent struct {
+	sockPath string
+	comment  string
+	pubBlob  []byte
+	privKey  ed25519.PrivateKey
+	listener net.Listener
+
+	reject        atomic.Bool
+	signCount     atomic.Int64
+	approvedCount atomic.Int64
+
+	mu          sync.Mutex
+	conns       map[net.Conn]struct{}
+	closed      bool
+	closedCh    chan struct{}
+	holdRelease <-chan struct{}
+	holdEntered chan<- struct{}
+	wg          sync.WaitGroup
+}
+
+func sshEncodeString(b []byte) []byte {
+	out := make([]byte, 4+len(b))
+	binary.BigEndian.PutUint32(out[:4], uint32(len(b)))
+	copy(out[4:], b)
+	return out
+}
+
+func sshReadString(b []byte) ([]byte, []byte, error) {
+	if len(b) < 4 {
+		return nil, nil, errors.New("truncated ssh string length")
+	}
+	n := binary.BigEndian.Uint32(b[:4])
+	if uint64(len(b)-4) < uint64(n) {
+		return nil, nil, errors.New("truncated ssh string payload")
+	}
+	return b[4 : 4+n], b[4+n:], nil
+}
+
+func newMockSSHAgent(t *testing.T, sockPath, comment string) *mockSSHAgent {
+	t.Helper()
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ed25519 key: %v", err)
+	}
+	pubBlob := append(sshEncodeString([]byte("ssh-ed25519")), sshEncodeString(pub)...)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen mock agent %s: %v", sockPath, err)
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		ln.Close()
+		t.Fatalf("chmod mock agent %s: %v", sockPath, err)
+	}
+	a := &mockSSHAgent{
+		sockPath: sockPath,
+		comment:  comment,
+		pubBlob:  pubBlob,
+		privKey:  priv,
+		listener: ln,
+		conns:    make(map[net.Conn]struct{}),
+		closedCh: make(chan struct{}),
+	}
+	a.wg.Add(1)
+	go a.serve()
+	t.Cleanup(a.Close)
+	return a
+}
+
+func (a *mockSSHAgent) Sock() string             { return a.sockPath }
+func (a *mockSSHAgent) SignCount() int64         { return a.signCount.Load() }
+func (a *mockSSHAgent) ApprovedSignCount() int64 { return a.approvedCount.Load() }
+func (a *mockSSHAgent) SetReject(v bool)         { a.reject.Store(v) }
+func (a *mockSSHAgent) SetHold(release <-chan struct{}, entered chan<- struct{}) {
+	a.mu.Lock()
+	a.holdRelease = release
+	a.holdEntered = entered
+	a.mu.Unlock()
+}
+func (a *mockSSHAgent) AuthorizedKey() string {
+	return "ssh-ed25519 " + base64.StdEncoding.EncodeToString(a.pubBlob) + " " + a.comment
+}
+
+func (a *mockSSHAgent) Close() {
+	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
+	a.closed = true
+	close(a.closedCh)
+	_ = a.listener.Close()
+	for c := range a.conns {
+		_ = c.Close()
+	}
+	a.mu.Unlock()
+	a.wg.Wait()
+	_ = os.Remove(a.sockPath)
+}
+
+func (a *mockSSHAgent) serve() {
+	defer a.wg.Done()
+	for {
+		conn, err := a.listener.Accept()
+		if err != nil {
+			return
+		}
+		a.mu.Lock()
+		if a.closed {
+			a.mu.Unlock()
+			_ = conn.Close()
+			return
+		}
+		a.conns[conn] = struct{}{}
+		a.mu.Unlock()
+
+		a.wg.Add(1)
+		go func(c net.Conn) {
+			defer a.wg.Done()
+			defer func() {
+				a.mu.Lock()
+				delete(a.conns, c)
+				a.mu.Unlock()
+				_ = c.Close()
+			}()
+			a.handleConn(c)
+		}(conn)
+	}
+}
+
+func (a *mockSSHAgent) handleConn(c net.Conn) {
+	var lenBuf [4]byte
+	for {
+		if _, err := io.ReadFull(c, lenBuf[:]); err != nil {
+			return
+		}
+		msgLen := binary.BigEndian.Uint32(lenBuf[:])
+		if msgLen == 0 || msgLen > 1<<20 {
+			return
+		}
+		msg := make([]byte, msgLen)
+		if _, err := io.ReadFull(c, msg); err != nil {
+			return
+		}
+		resp := a.handleMessage(msg)
+		var outLen [4]byte
+		binary.BigEndian.PutUint32(outLen[:], uint32(len(resp)))
+		if _, err := c.Write(outLen[:]); err != nil {
+			return
+		}
+		if _, err := c.Write(resp); err != nil {
+			return
+		}
+	}
+}
+
+func (a *mockSSHAgent) handleMessage(msg []byte) []byte {
+	switch msg[0] {
+	case sshAgentRequestIdentities:
+		var buf bytes.Buffer
+		buf.WriteByte(sshAgentIdentitiesAnswer)
+		var nkeys [4]byte
+		binary.BigEndian.PutUint32(nkeys[:], 1)
+		buf.Write(nkeys[:])
+		buf.Write(sshEncodeString(a.pubBlob))
+		buf.Write(sshEncodeString([]byte(a.comment)))
+		return buf.Bytes()
+
+	case sshAgentSignRequest:
+		a.signCount.Add(1)
+		a.mu.Lock()
+		release, entered := a.holdRelease, a.holdEntered
+		a.mu.Unlock()
+		if release != nil {
+			if entered != nil {
+				select {
+				case entered <- struct{}{}:
+				default:
+				}
+			}
+			select {
+			case <-release:
+			case <-a.closedCh:
+				return []byte{sshAgentFailure}
+			}
+		}
+		if a.reject.Load() {
+			return []byte{sshAgentFailure}
+		}
+		keyBlob, rest, err := sshReadString(msg[1:])
+		if err != nil || !bytes.Equal(keyBlob, a.pubBlob) {
+			return []byte{sshAgentFailure}
+		}
+		data, _, err := sshReadString(rest)
+		if err != nil {
+			return []byte{sshAgentFailure}
+		}
+		sig := ed25519.Sign(a.privKey, data)
+		sigBlob := append(sshEncodeString([]byte("ssh-ed25519")), sshEncodeString(sig)...)
+		a.approvedCount.Add(1)
+		return append([]byte{sshAgentSignResponse}, sshEncodeString(sigBlob)...)
+
+	default:
+		return []byte{sshAgentFailure}
+	}
+}
+
+type testSSHD struct {
+	name    string
+	port    int
+	cmd     *exec.Cmd
+	logPath string
+}
+
+func findSSHD(t *testing.T) string {
+	t.Helper()
+	for _, candidate := range []string{"/usr/sbin/sshd", "sshd"} {
+		if p, err := exec.LookPath(candidate); err == nil {
+			return p
+		}
+	}
+	t.Fatal("sshd not found")
+	return ""
+}
+
+func allocatePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("allocate ephemeral port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
+func generateSSHKey(t *testing.T, keyPath string) string {
+	t.Helper()
+	cmd := exec.Command("ssh-keygen", "-t", "ed25519", "-N", "", "-f", keyPath, "-q")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("ssh-keygen %s: %v\n%s", keyPath, err, out)
+	}
+	pub, err := os.ReadFile(keyPath + ".pub")
+	if err != nil {
+		t.Fatalf("read pubkey %s.pub: %v", keyPath, err)
+	}
+	return strings.TrimSpace(string(pub))
+}
+
+func startTestSSHD(t *testing.T, root, name, authKeys string) *testSSHD {
+	t.Helper()
+	sshdPath := findSSHD(t)
+	hostKey := filepath.Join(root, name+"_hk")
+	generateSSHKey(t, hostKey)
+
+	authKeysPath := filepath.Join(root, name+"_ak")
+	if err := os.WriteFile(authKeysPath, []byte(authKeys+"\n"), 0o600); err != nil {
+		t.Fatalf("write authorized_keys for %s: %v", name, err)
+	}
+
+	port := allocatePort(t)
+	logPath := filepath.Join(root, name+"_sshd.log")
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		t.Fatalf("create sshd log %s: %v", logPath, err)
+	}
+	srv := &testSSHD{name: name, port: port, logPath: logPath}
+	cmd := exec.Command(sshdPath,
+		"-D", "-e",
+		"-f", "/dev/null",
+		"-p", fmt.Sprintf("%d", port),
+		"-h", hostKey,
+		"-o", "ListenAddress=127.0.0.1",
+		"-o", "PidFile=none",
+		"-o", "AuthorizedKeysFile="+authKeysPath,
+		"-o", "StrictModes=no",
+		"-o", "UsePAM=no",
+		"-o", "PasswordAuthentication=no",
+		"-o", "KbdInteractiveAuthentication=no",
+		"-o", "PubkeyAuthentication=yes",
+		"-o", "AllowAgentForwarding=yes",
+		"-o", "PrintMotd=no",
+		"-o", "PrintLastLog=no",
+	)
+	cmd.Stderr = logFile
+	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
+		t.Fatalf("start sshd %s: %v", name, err)
+	}
+	_ = logFile.Close()
+	srv.cmd = cmd
+
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+		if t.Failed() {
+			if data, err := os.ReadFile(logPath); err == nil {
+				t.Logf("sshd[%s] stderr:\n%s", name, string(data))
+			}
+		}
+	})
+
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, err := net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return srv
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	data, _ := os.ReadFile(logPath)
+	t.Fatalf("sshd %s did not start listening on %s\nstderr:\n%s", name, addr, string(data))
+	return nil
+}
+
+type e2eEnv struct {
+	t             *testing.T
+	root          string
+	binPath       string
+	stateDir      string
+	sshConfig     string
+	diskKeyConfig string
+	defaultAgent  *mockSSHAgent
+	approverAgent *mockSSHAgent
+}
+
+func newE2EEnv(t *testing.T, withAuthorizedDiskKey bool) *e2eEnv {
+	t.Helper()
+	root, err := os.MkdirTemp("/tmp", "sa-*")
+	if err != nil {
+		t.Fatalf("mkdirtemp /tmp/sa-*: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+
+	binPath := getCompiledCLI(t)
+	stateDir := filepath.Join(root, "st")
+	defaultAgent := newMockSSHAgent(t, filepath.Join(root, "d.sock"), "default-agent")
+	approverAgent := newMockSSHAgent(t, filepath.Join(root, "a.sock"), "approver-agent")
+
+	triggerKeyPath := filepath.Join(root, "trig")
+	triggerPub := generateSSHKey(t, triggerKeyPath)
+
+	targetKeys := []string{defaultAgent.AuthorizedKey(), approverAgent.AuthorizedKey()}
+	var diskKeyPath string
+	if withAuthorizedDiskKey {
+		diskKeyPath = filepath.Join(root, "disk_key")
+		targetKeys = append(targetKeys, generateSSHKey(t, diskKeyPath))
+	}
+
+	cfgPath := filepath.Join(root, "cfg")
+	executorSSHD := startTestSSHD(t, root, "exec", approverAgent.AuthorizedKey())
+	targetSSHD := startTestSSHD(t, root, "targ", strings.Join(targetKeys, "\n"))
+	forcedCmd := fmt.Sprintf(
+		"%s approve --to executor --agent %s --ssh-config %s --remote-bin %s --state-dir %s",
+		binPath, approverAgent.Sock(), cfgPath, binPath, stateDir,
+	)
+	approverSSHD := startTestSSHD(t, root, "appr", fmt.Sprintf(`restrict,command="%s" %s`, forcedCmd, triggerPub))
+
+	u, err := user.Current()
+	if err != nil {
+		t.Fatalf("current user: %v", err)
+	}
+	baseCfg := fmt.Sprintf(`Host *
+  User %s
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  GlobalKnownHostsFile /dev/null
+  LogLevel ERROR
+  IdentityAgent %s
+
+Host approver
+  HostName 127.0.0.1
+  Port %d
+  IdentityFile %s
+  IdentitiesOnly yes
+  IdentityAgent none
+
+Host executor
+  HostName 127.0.0.1
+  Port %d
+
+Host target
+  HostName 127.0.0.1
+  Port %d
+  IdentityAgent %s
+`, u.Username, defaultAgent.Sock(), approverSSHD.port, triggerKeyPath, executorSSHD.port, targetSSHD.port, defaultAgent.Sock())
+	if err := os.WriteFile(cfgPath, []byte(baseCfg), 0o600); err != nil {
+		t.Fatalf("write ssh config: %v", err)
+	}
+
+	var diskKeyConfig string
+	if withAuthorizedDiskKey {
+		diskKeyConfig = filepath.Join(root, "cfg_disk")
+		if err := os.WriteFile(diskKeyConfig, []byte(baseCfg+fmt.Sprintf("  IdentityFile %s\n", diskKeyPath)), 0o600); err != nil {
+			t.Fatalf("write disk-key ssh config: %v", err)
+		}
+	}
+
+	return &e2eEnv{
+		t:             t,
+		root:          root,
+		binPath:       binPath,
+		stateDir:      stateDir,
+		sshConfig:     cfgPath,
+		diskKeyConfig: diskKeyConfig,
+		defaultAgent:  defaultAgent,
+		approverAgent: approverAgent,
+	}
+}
+
+func (e *e2eEnv) runCLIContext(ctx context.Context, args ...string) (string, string, int, error) {
+	cmd := exec.CommandContext(ctx, e.binPath, args...)
+	var env []string
+	for _, kv := range os.Environ() {
+		if !strings.HasPrefix(kv, "SSH_AUTH_SOCK=") {
+			env = append(env, kv)
+		}
+	}
+	cmd.Env = append(env, "SSH_AUTH_SOCK="+e.defaultAgent.Sock())
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return stdout.String(), stderr.String(), -1, ctxErr
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return stdout.String(), stderr.String(), exitErr.ExitCode(), nil
+		}
+		return stdout.String(), stderr.String(), -1, err
+	}
+	return stdout.String(), stderr.String(), 0, nil
+}
+
+func (e *e2eEnv) runCLI(args ...string) (string, string, int) {
+	e.t.Helper()
+	stdout, stderr, code, err := e.runCLIContext(context.Background(), args...)
+	if err != nil {
+		e.t.Fatalf("exec %v failed: %v", args, err)
+	}
+	return stdout, stderr, code
+}
+
+type taskStateView struct {
+	Status        string    `json:"status"`
+	AgentSock     string    `json:"agent_sock"`
+	ForwardedSock string    `json:"forwarded_sock"`
+	ExpiresAt     time.Time `json:"expires_at"`
+}
+
+func (e *e2eEnv) readTaskState(taskID string) taskStateView {
+	e.t.Helper()
+	data, err := os.ReadFile(filepath.Join(e.stateDir, taskID, "state.json"))
+	if err != nil {
+		e.t.Fatalf("read state.json for %s: %v", taskID, err)
+	}
+	var st taskStateView
+	if err := json.Unmarshal(data, &st); err != nil {
+		e.t.Fatalf("unmarshal state.json for %s: %v", taskID, err)
+	}
+	return st
+}
+
+func waitForGone(t *testing.T, path string, timeout time.Duration) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if _, err := os.Lstat(path); os.IsNotExist(err) {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("expected %s to be removed within %s, but it still exists", path, timeout)
+}
+
+func killCallbackSSHForTask(t *testing.T, taskID string) {
+	t.Helper()
+	out, err := exec.Command("ps", "-eo", "pid=,args=").Output()
+	if err != nil {
+		t.Fatalf("ps failed: %v", err)
+	}
+	needle := "receive --task " + taskID
+	killed := 0
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || !strings.Contains(line, needle) {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 || filepath.Base(fields[1]) != "ssh" {
+			continue
+		}
+		if pid, err := strconv.Atoi(fields[0]); err == nil && syscall.Kill(pid, syscall.SIGKILL) == nil {
+			killed++
+		}
+	}
+	if killed == 0 {
+		t.Fatalf("could not find callback ssh process for task %s", taskID)
+	}
+}
+
+func TestE2EOpenRunClose(t *testing.T) {
+	env := newE2EEnv(t, false)
+
+	stdout, stderr, code := env.runCLI(
+		"open", "--via", "approver", "--host", "target",
+		"--ssh-config", env.sshConfig, "--state-dir", env.stateDir,
+	)
+	if code != 0 {
+		t.Fatalf("open failed (code=%d): %s", code, stderr)
+	}
+	taskID := strings.TrimSpace(stdout)
+	st := env.readTaskState(taskID)
+	wantAgentSock := filepath.Join(env.stateDir, taskID, "a.sock")
+	if st.AgentSock != wantAgentSock || st.ForwardedSock == "" || st.ForwardedSock == env.defaultAgent.Sock() {
+		t.Fatalf("unexpected task sockets: %+v", st)
+	}
+	afterOpen := env.approverAgent.ApprovedSignCount()
+	if afterOpen < 1 || env.defaultAgent.SignCount() != 0 {
+		t.Fatalf("unexpected signs after open: approver=%d default=%d", afterOpen, env.defaultAgent.SignCount())
+	}
+
+	// Run #1: direct ssh.
+	stdout, stderr, code = env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "ok1")
+	if code != 0 || strings.TrimSpace(stdout) != "ok1" {
+		t.Fatalf("run #1 failed (code=%d) stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	afterRun1 := env.approverAgent.ApprovedSignCount()
+	if afterRun1 <= afterOpen || env.defaultAgent.SignCount() != 0 {
+		t.Fatalf("unexpected signs after run #1: approver=%d default=%d", afterRun1, env.defaultAgent.SignCount())
+	}
+
+	// Run #2: direct ssh + GIT_SSH_COMMAND reusing the same taskID.
+	stdout, stderr, code = env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "ok2")
+	if code != 0 || strings.TrimSpace(stdout) != "ok2" {
+		t.Fatalf("run #2 failed (code=%d) stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	stdout, stderr, code = env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "sh", "-c", `eval "$GIT_SSH_COMMAND target echo ok-git"`)
+	if code != 0 || strings.TrimSpace(stdout) != "ok-git" {
+		t.Fatalf("GIT_SSH_COMMAND run failed (code=%d) stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if env.approverAgent.ApprovedSignCount() < afterRun1+2 || env.defaultAgent.SignCount() != 0 {
+		t.Fatalf("unexpected signs after run #2/git: approver=%d default=%d", env.approverAgent.ApprovedSignCount(), env.defaultAgent.SignCount())
+	}
+
+	// Close + idempotent repeated close + cleanup verification.
+	if _, stderr, code = env.runCLI("close", taskID, "--state-dir", env.stateDir); code != 0 {
+		t.Fatalf("close failed (code=%d): %s", code, stderr)
+	}
+	waitForGone(t, filepath.Join(env.stateDir, taskID), 2*time.Second)
+	waitForGone(t, st.ForwardedSock, 2*time.Second)
+
+	stdout, stderr, code = env.runCLI("close", taskID, "--state-dir", env.stateDir)
+	if code != 0 || !strings.Contains(stdout, "already closed") {
+		t.Fatalf("repeated close: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// Run #3 after close must fail non-zero without touching defaultAgent.
+	stdout, stderr, code = env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "ok3")
+	if code == 0 || strings.TrimSpace(stderr) == "" || env.defaultAgent.SignCount() != 0 {
+		t.Fatalf("run #3 after close: code=%d stdout=%q stderr=%q defaultSigns=%d", code, stdout, stderr, env.defaultAgent.SignCount())
+	}
+}
+
+func TestE2EApproverRejectAndPolicyGuards(t *testing.T) {
+	t.Run("business_reject_no_fallback", func(t *testing.T) {
+		env := newE2EEnv(t, true)
+		stdout, stderr, code := env.runCLI(
+			"open", "--via", "approver", "--host", "target",
+			"--ssh-config", env.sshConfig, "--state-dir", env.stateDir,
+		)
+		if code != 0 {
+			t.Fatalf("open failed (code=%d): %s", code, stderr)
+		}
+		taskID := strings.TrimSpace(stdout)
+		t.Cleanup(func() { _, _, _ = env.runCLI("close", taskID, "--state-dir", env.stateDir) })
+
+		before := env.approverAgent.SignCount()
+		env.approverAgent.SetReject(true)
+		if stdout, _, code := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "fail"); code == 0 {
+			t.Fatalf("expected rejected sign to fail, got stdout=%q", stdout)
+		}
+		if env.approverAgent.SignCount() <= before || env.defaultAgent.SignCount() != 0 {
+			t.Fatalf("unexpected signs on reject: approver=%d default=%d", env.approverAgent.SignCount(), env.defaultAgent.SignCount())
+		}
+
+		// Tool does not cache approval/denial: subsequent request on same open task succeeds once allowed.
+		env.approverAgent.SetReject(false)
+		stdout, stderr, code = env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "ok")
+		if code != 0 || strings.TrimSpace(stdout) != "ok" || env.defaultAgent.SignCount() != 0 {
+			t.Fatalf("run after unreject failed: code=%d stdout=%q stderr=%q default=%d", code, stdout, stderr, env.defaultAgent.SignCount())
+		}
+	})
+
+	t.Run("explicit_disk_identityfile_blocked_for_ssh_and_git", func(t *testing.T) {
+		env := newE2EEnv(t, true)
+		stdout, stderr, code := env.runCLI(
+			"open", "--via", "approver", "--host", "target",
+			"--ssh-config", env.sshConfig, "--state-dir", env.stateDir,
+		)
+		if code != 0 {
+			t.Fatalf("open failed (code=%d): %s", code, stderr)
+		}
+		taskID := strings.TrimSpace(stdout)
+		t.Cleanup(func() { _, _, _ = env.runCLI("close", taskID, "--state-dir", env.stateDir) })
+
+		env.approverAgent.SetReject(true)
+		if _, stderr, code := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.diskKeyConfig, "target", "echo", "nope"); code == 0 || !strings.Contains(stderr, "IdentityFile") {
+			t.Fatalf("expected direct ssh disk IdentityFile rejection: code=%d stderr=%q", code, stderr)
+		}
+		if _, stderr, code := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--ssh-config", env.diskKeyConfig, "--", "sh", "-c", `eval "$GIT_SSH_COMMAND target echo nope"`); code == 0 || !strings.Contains(stderr, "IdentityFile") {
+			t.Fatalf("expected GIT_SSH_COMMAND disk IdentityFile rejection: code=%d stderr=%q", code, stderr)
+		}
+		if env.defaultAgent.SignCount() != 0 {
+			t.Fatalf("defaultAgent signed: %d", env.defaultAgent.SignCount())
+		}
+	})
+
+	t.Run("caller_controlpath_escape_blocked", func(t *testing.T) {
+		env := newE2EEnv(t, false)
+		cmSock := filepath.Join(env.root, "cm.sock")
+		cmCmd := exec.Command("ssh", "-F", env.sshConfig, "-M", "-S", cmSock, "-N", "target")
+		cmCmd.Env = append(os.Environ(), "SSH_AUTH_SOCK="+env.defaultAgent.Sock())
+		if err := cmCmd.Start(); err != nil {
+			t.Fatalf("start ControlMaster: %v", err)
+		}
+		t.Cleanup(func() {
+			if cmCmd.Process != nil {
+				_ = cmCmd.Process.Kill()
+				_ = cmCmd.Wait()
+			}
+		})
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(25 * time.Millisecond) {
+			if _, err := os.Lstat(cmSock); err == nil {
+				break
+			}
+		}
+		if _, err := os.Lstat(cmSock); err != nil {
+			t.Fatalf("ControlMaster socket did not appear: %v", err)
+		}
+		baseline := env.defaultAgent.SignCount()
+
+		stdout, stderr, code := env.runCLI(
+			"open", "--via", "approver", "--host", "target",
+			"--ssh-config", env.sshConfig, "--state-dir", env.stateDir,
+		)
+		if code != 0 {
+			t.Fatalf("open failed (code=%d): %s", code, stderr)
+		}
+		taskID := strings.TrimSpace(stdout)
+		t.Cleanup(func() { _, _, _ = env.runCLI("close", taskID, "--state-dir", env.stateDir) })
+
+		for _, sockArg := range []string{cmSock, " none "} {
+			if _, stderr, code := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "-S", sockArg, "target", "echo", "escape"); code == 0 || !strings.Contains(stderr, "ControlPath") {
+				t.Fatalf("expected ControlPath rejection for -S %q: code=%d stderr=%q", sockArg, code, stderr)
+			}
+		}
+		if env.defaultAgent.SignCount() != baseline {
+			t.Fatalf("defaultAgent signed during ControlPath test")
+		}
+	})
+
+	t.Run("callback_reject_during_open_cleans_up", func(t *testing.T) {
+		env := newE2EEnv(t, false)
+		env.approverAgent.SetReject(true)
+		if stdout, stderr, code := env.runCLI(
+			"open", "--via", "approver", "--host", "target",
+			"--ssh-config", env.sshConfig, "--state-dir", env.stateDir,
+		); code == 0 || strings.TrimSpace(stderr) == "" {
+			t.Fatalf("expected open to fail on callback reject: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if entries, err := os.ReadDir(env.stateDir); err == nil && len(entries) != 0 {
+			t.Fatalf("expected empty stateDir after failed open, found %d entries", len(entries))
+		}
+		if env.defaultAgent.SignCount() != 0 {
+			t.Fatalf("defaultAgent signed: %d", env.defaultAgent.SignCount())
+		}
+	})
+}
+
+func TestE2EMidTaskDisconnect(t *testing.T) {
+	t.Run("callback_ssh_killed", func(t *testing.T) {
+		env := newE2EEnv(t, false)
+		stdout, stderr, code := env.runCLI(
+			"open", "--via", "approver", "--host", "target",
+			"--ssh-config", env.sshConfig, "--state-dir", env.stateDir,
+		)
+		if code != 0 {
+			t.Fatalf("open failed (code=%d): %s", code, stderr)
+		}
+		taskID := strings.TrimSpace(stdout)
+		st := env.readTaskState(taskID)
+
+		if stdout, stderr, code := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "ok"); code != 0 || strings.TrimSpace(stdout) != "ok" {
+			t.Fatalf("pre-drop run failed (code=%d): %s", code, stderr)
+		}
+
+		killCallbackSSHForTask(t, taskID)
+		waitForGone(t, st.ForwardedSock, 3*time.Second)
+		waitForGone(t, filepath.Join(env.stateDir, taskID), 3*time.Second)
+
+		if stdout, _, code := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "after"); code == 0 || env.defaultAgent.SignCount() != 0 {
+			t.Fatalf("post-drop run: code=%d stdout=%q default=%d", code, stdout, env.defaultAgent.SignCount())
+		}
+	})
+
+	t.Run("approver_agent_closed_revokes_task", func(t *testing.T) {
+		env := newE2EEnv(t, false)
+		stdout, stderr, code := env.runCLI(
+			"open", "--via", "approver", "--host", "target",
+			"--ssh-config", env.sshConfig, "--state-dir", env.stateDir,
+		)
+		if code != 0 {
+			t.Fatalf("open failed (code=%d): %s", code, stderr)
+		}
+		taskID := strings.TrimSpace(stdout)
+		st := env.readTaskState(taskID)
+
+		if stdout, stderr, code := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "ok"); code != 0 || strings.TrimSpace(stdout) != "ok" {
+			t.Fatalf("initial run failed (code=%d): %s", code, stderr)
+		}
+
+		env.approverAgent.Close()
+
+		// Next run's ping probe detects dead approver agent and revokes the task.
+		if stdout, _, code := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "dead"); code == 0 {
+			t.Fatalf("expected run after approverAgent close to fail, got stdout=%q", stdout)
+		}
+		waitForGone(t, filepath.Join(env.stateDir, taskID), 3*time.Second)
+		waitForGone(t, st.ForwardedSock, 3*time.Second)
+		if env.defaultAgent.SignCount() != 0 {
+			t.Fatalf("defaultAgent signed: %d", env.defaultAgent.SignCount())
+		}
+	})
+}
+
+func TestE2EConcurrentTasks(t *testing.T) {
+	env := newE2EEnv(t, false)
+
+	out1, err1, code1 := env.runCLI("open", "--via", "approver", "--host", "target", "--ssh-config", env.sshConfig, "--state-dir", env.stateDir)
+	if code1 != 0 {
+		t.Fatalf("open task1 failed: %s", err1)
+	}
+	task1 := strings.TrimSpace(out1)
+	st1 := env.readTaskState(task1)
+
+	out2, err2, code2 := env.runCLI("open", "--via", "approver", "--host", "target", "--ssh-config", env.sshConfig, "--state-dir", env.stateDir)
+	if code2 != 0 {
+		t.Fatalf("open task2 failed: %s", err2)
+	}
+	task2 := strings.TrimSpace(out2)
+	st2 := env.readTaskState(task2)
+	t.Cleanup(func() { _, _, _ = env.runCLI("close", task2, "--state-dir", env.stateDir) })
+
+	if task1 == task2 || st1.AgentSock == st2.AgentSock || st1.ForwardedSock == st2.ForwardedSock {
+		t.Fatalf("expected distinct task IDs and sockets")
+	}
+	if _, stderr, code := env.runCLI("close", task1, "--state-dir", env.stateDir); code != 0 {
+		t.Fatalf("close task1 failed: %s", stderr)
+	}
+	waitForGone(t, filepath.Join(env.stateDir, task1), 2*time.Second)
+	waitForGone(t, st1.ForwardedSock, 2*time.Second)
+
+	if _, _, code := env.runCLI("run", task1, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "dead"); code == 0 {
+		t.Fatal("expected closed task1 run to fail")
+	}
+
+	beforeT2 := env.approverAgent.ApprovedSignCount()
+	stdout, stderr, code := env.runCLI("run", task2, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "alive")
+	if code != 0 || strings.TrimSpace(stdout) != "alive" || env.approverAgent.ApprovedSignCount() <= beforeT2 || env.defaultAgent.SignCount() != 0 {
+		t.Fatalf("task2 run failed: code=%d stdout=%q stderr=%q default=%d", code, stdout, stderr, env.defaultAgent.SignCount())
+	}
+
+	if _, stderr, code := env.runCLI("close", task2, "--state-dir", env.stateDir); code != 0 {
+		t.Fatalf("close task2 failed: %s", stderr)
+	}
+	waitForGone(t, filepath.Join(env.stateDir, task2), 2*time.Second)
+	waitForGone(t, st2.ForwardedSock, 2*time.Second)
+}
+
+func TestE2EPendingApprovalRevokedOnClose(t *testing.T) {
+	env := newE2EEnv(t, false)
+	stdout, stderr, code := env.runCLI(
+		"open", "--via", "approver", "--host", "target",
+		"--ssh-config", env.sshConfig, "--state-dir", env.stateDir,
+	)
+	if code != 0 {
+		t.Fatalf("open failed (code=%d): %s", code, stderr)
+	}
+	taskID := strings.TrimSpace(stdout)
+	st := env.readTaskState(taskID)
+
+	// Hold the next signing request at approverAgent (simulating a pending Bitwarden prompt).
+	releaseCh := make(chan struct{})
+	enteredCh := make(chan struct{}, 1)
+	env.approverAgent.SetHold(releaseCh, enteredCh)
+	defer env.approverAgent.SetHold(nil, nil)
+
+	type runRes struct {
+		stdout, stderr string
+		code           int
+		err            error
+	}
+	runCtx, cancelRun := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelRun()
+	runDone := make(chan runRes, 1)
+	go func() {
+		so, se, rc, err := env.runCLIContext(runCtx, "run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "pending")
+		runDone <- runRes{stdout: so, stderr: se, code: rc, err: err}
+	}()
+
+	select {
+	case <-enteredCh:
+	case <-time.After(5 * time.Second):
+		close(releaseCh)
+		cancelRun()
+		t.Fatal("pending run -- ssh did not reach approverAgent signing request")
+	}
+
+	// Close the task while authentication is still pending approval.
+	if _, stderr, code := env.runCLI("close", taskID, "--state-dir", env.stateDir); code != 0 {
+		close(releaseCh)
+		cancelRun()
+		t.Fatalf("close during pending approval failed (code=%d): %s", code, stderr)
+	}
+	waitForGone(t, filepath.Join(env.stateDir, taskID), 2*time.Second)
+	waitForGone(t, st.ForwardedSock, 2*time.Second)
+
+	// Release the held sign response; the pending ssh command must exit non-zero promptly.
+	close(releaseCh)
+	var res runRes
+	select {
+	case res = <-runDone:
+	case <-time.After(5 * time.Second):
+		cancelRun()
+		t.Fatal("pending run -- ssh did not exit after close")
+	}
+	if res.err != nil {
+		t.Fatalf("pending run -- ssh exec error: %v", res.err)
+	}
+	if res.code == 0 {
+		t.Fatalf("pending run -- ssh succeeded after close: stdout=%q", res.stdout)
+	}
+	if env.defaultAgent.SignCount() != 0 {
+		t.Fatalf("defaultAgent signed during pending-approval close: %d", env.defaultAgent.SignCount())
+	}
+}
+
+func TestE2EHardExpiry(t *testing.T) {
+	env := newE2EEnv(t, false)
+	ttlFlag := "5s"
+	if cliRaceEnabled {
+		ttlFlag = "10s"
+	}
+
+	stdout, stderr, code := env.runCLI(
+		"open", "--via", "approver", "--host", "target",
+		"--ssh-config", env.sshConfig, "--state-dir", env.stateDir, "--ttl", ttlFlag,
+	)
+	if code != 0 {
+		t.Fatalf("open with short ttl failed (code=%d): %s", code, stderr)
+	}
+	taskID := strings.TrimSpace(stdout)
+	stBefore := env.readTaskState(taskID)
+
+	stdout, stderr, code = env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "before")
+	if code != 0 || strings.TrimSpace(stdout) != "before" {
+		t.Fatalf("pre-expiry run failed (code=%d) stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if stAfter := env.readTaskState(taskID); !stAfter.ExpiresAt.Equal(stBefore.ExpiresAt) {
+		t.Fatalf("run extended ExpiresAt: before=%s after=%s", stBefore.ExpiresAt, stAfter.ExpiresAt)
+	}
+
+	if rem := time.Until(stBefore.ExpiresAt); rem > 0 {
+		time.Sleep(rem + 500*time.Millisecond)
+	}
+	waitForGone(t, filepath.Join(env.stateDir, taskID), 3*time.Second)
+	waitForGone(t, stBefore.ForwardedSock, 3*time.Second)
+
+	if stdout, _, code := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "after"); code == 0 || env.defaultAgent.SignCount() != 0 {
+		t.Fatalf("post-expiry run: code=%d stdout=%q default=%d", code, stdout, env.defaultAgent.SignCount())
+	}
+}
