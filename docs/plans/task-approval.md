@@ -54,7 +54,7 @@ ssh-approval close <任务ID>
 - 硬到期（`--ttl 5s` / `-race` 下 `10s`）：到期前 `run` 成功且不续期，到期后自动回收并在后续 `run` 返回非零失败；`--ttl 0s`/`< 1s`/`31m`、TTL 溢出值、仅查最近一层 `sshd`（不回溯外层 SSH 会话）、祖先 `sshd` 探测不可用、路径穿越、FIFO `state.json` 不阻塞、符号链接目录/`state.json`/临时文件、残留活跃转发 socket 与目录内非预期文件均被拒绝且保留现场。
 - 多密钥 agent 精确选钥（`TestE2EMultiKeyAgentSelection`）：审批端模拟 agent 持有 10 把 Ed25519 密钥，执行端与目标端 `sshd` 均设置 `MaxAuthTries=6` 且仅授权第 8 把密钥；`ssh_config` 为两者配置 `IdentityFile <key8.pub>` + `IdentitiesOnly yes`（磁盘同目录故意保留对应私钥 `key8`），`open` 与后续 `run`（`ssh` 及 `GIT_SSH_COMMAND`）均通过第 8 把密钥成功且默认 agent 签名次数为 `0`；另设仅授权第 2 把密钥的目标配合 `IdentityFile <key1.pub>` + `IdentitiesOnly yes` 证实 OpenSSH 不会回退尝试 agent 中未列出的其他密钥；审批端拒绝时非零失败且绝不回退到磁盘同级私钥或默认 agent，`close` 彻底清理；单测同步覆盖合法 `.pub` 及多行远端命令放行，以及私钥、含 `PRIVATE KEY`/截断或混合非法密钥的 `.pub`、符号链接/FIFO/`..` 穿越、展开 `~/` 后含 `%`/`$`/控制字符、尾随空格/CR 与选项/目标内嵌换行拒绝。
 
-以上仅覆盖本机回环自动化证据；下表记录两台真机 `A → B` 方向的首轮与第二轮实机验证结果，其余未测项、Git 只读、Herdr 重连及 `B → A` 方向均保持 `待测` / `待人工`。
+以上仅覆盖本机回环自动化证据；下表记录两台真机 `A → B` 与 `B → A` 两个方向的核心实机验证结果，其余未测项（`status`、Git 只读、Herdr 重连、实机断线/超时/并发等）均保持 `待测`。
 
 ## 验收与退役
 
@@ -62,11 +62,11 @@ ssh-approval close <任务ID>
 
 | Go 版验收项 | A → B | B → A |
 | --- | --- | --- |
-| 执行端能用受限身份触发，通用命令和转发被拒绝；审批端回连选定 agent | 已通过（首轮确认受限触发拒绝通用命令与转发、真实 macOS `sshd-session` 经 `lsof` 核验；第二轮 `b52ca82` 在执行端 `authorized_keys` 零写入且 `MaxAuthTries=6` 下，经 `IdentityFile <.pub>` + `IdentitiesOnly yes` 直接使用审批端 11 把密钥中的第 8 把现有授权公钥完成回连） | 待测 |
-| 查看任务状态；换 shell 的两次独立 CLI 调用复用同一 ID，到期不延期 | 部分通过（两轮实机均验证 `open` → 两次独立只读 SSH `run` 复用同一 ID → 连续两次 `close` → 关闭后 `run` 失败；`status` 状态查看、跨 shell 与到期不延期仍待测） | 待测 |
-| 新 SSH 连接、Git 只读访问选定该 agent；既有 Herdr 重连后撤下单别名接入 | 部分通过（新 SSH 经任务 `a.sock` 且仅提供选定公钥已通过；Git 只读访问与 Herdr 单别名重连/撤下待测） | 待测 |
-| 人在审批端区分回连与业务签名，分别验证允许、拒绝和执行端结果 | 已通过（审批端开启逐次询问后分别确认回连允许、业务允许及业务人工点击拒绝 Deny 返回 `255`；验证后已恢复审批端原有偏好设置） | 待人工 |
-| 拒绝或断线后新认证失败，无其他凭据或已认证连接掩盖失败 | 部分通过（实机人工 Deny 后返回 `255`，SSH 调试日志确认任务 `a.sock` 拒签且无本地 agent、密码、ControlMaster 或磁盘私钥回退；实机中途断线待测） | 待测 |
-| 主动关闭、超时和中断后本任务收回；重复关闭、并行任务和原 SSH 路径均按预期处理 | 部分通过（两轮实机均验证主动 `close`、重复 `close` 幂等、任务目录与转发 socket 清理及关闭后 `run` 失败；超时、中断、并行任务与原 SSH 路径待测） | 待测 |
+| 执行端能用受限身份触发，通用命令和转发被拒绝；审批端回连选定 agent | 已通过（首轮确认受限触发拒绝通用命令与转发、真实 macOS `sshd-session` 经 `lsof` 核验；第二轮 `b52ca82` 在执行端 `authorized_keys` 零写入且 `MaxAuthTries=6` 下，经 `IdentityFile <.pub>` + `IdentitiesOnly yes` 直接使用审批端 11 把密钥中的第 8 把现有授权公钥完成回连） | 已通过（`b52ca82`：受限触发拒绝 `id` 退出 `1`；执行端 `authorized_keys` 零写入且 `AllowAgentForwarding=yes`、`MaxAuthTries=6` 下，经 `IdentityFile <.pub>` + `IdentitiesOnly yes` 使用审批端 11 把密钥中的第 1 把现有授权公钥完成回连；`lsof` 确认同 UID 回连 `sshd-session` 持有转发 socket 且外层驱动零转发） |
+| 查看任务状态；换 shell 的两次独立 CLI 调用复用同一 ID，到期不延期 | 部分通过（两轮实机均验证 `open` → 两次独立只读 SSH `run` 复用同一 ID → 连续两次 `close` → 关闭后 `run` 失败；`status` 状态查看、跨 shell 与到期不延期仍待测） | 部分通过（实机验证 `open` → 两次独立只读 SSH `run` 复用同一 ID → 连续两次 `close` → 关闭后 `run` 失败；`status` 状态查看、跨 shell 与到期不延期仍待测） |
+| 新 SSH 连接、Git 只读访问选定该 agent；既有 Herdr 重连后撤下单别名接入 | 部分通过（新 SSH 经任务 `a.sock` 且仅提供选定公钥已通过；Git 只读访问与 Herdr 单别名重连/撤下待测） | 部分通过（两次独立只读 SSH 均经任务 `a.sock` 且仅提供 1 把选定公钥通过；可选 Git `ls-remote` 因公钥认证退出 `128` 仍待指定对应 `.pub` 复测；Herdr 单别名重连/撤下待测） |
+| 人在审批端区分回连与业务签名，分别验证允许、拒绝和执行端结果 | 已通过（审批端开启逐次询问后分别确认回连允许、业务允许及业务人工点击拒绝 Deny 返回 `255`；验证后已恢复审批端原有偏好设置） | 已通过（审批端开启逐次询问后分别确认回连允许、业务允许及业务人工点击拒绝 Deny 返回 `255`） |
+| 拒绝或断线后新认证失败，无其他凭据或已认证连接掩盖失败 | 部分通过（实机人工 Deny 后返回 `255`，SSH 调试日志确认任务 `a.sock` 拒签且无本地 agent、密码、ControlMaster 或磁盘私钥回退；实机中途断线待测） | 部分通过（实机人工 Deny 后返回 `255`，日志与生效配置确认任务 `a.sock` 唯一公钥被目标接受后由审批端拒签，无本地 agent、密码、磁盘私钥或 ControlMaster 回退；实机中途断线待测） |
+| 主动关闭、超时和中断后本任务收回；重复关闭、并行任务和原 SSH 路径均按预期处理 | 部分通过（两轮实机均验证主动 `close`、重复 `close` 幂等、任务目录与转发 socket 清理及关闭后 `run` 失败；超时、中断、并行任务与原 SSH 路径待测） | 部分通过（实机验证主动 `close`、重复 `close` 幂等、任务目录与转发 socket 清理及关闭后 `run` 失败；超时、中断、并行任务与原 SSH 路径待测） |
 
 **Python 原型退役条件。** 验证期间，旧原型留在仓库外的现有位置。Go 产品独立运行。等上表两向真机和人工验收通过、原调用者已切换到 Go 后，移除两端属于原型的入口、专属配置和工作目录里的原型脚本。退役后复测 Git、SSH 与 Herdr。把已验证的行为更新到 README、帮助和安全说明，再移除本计划及引用。打包发布另行决定。
