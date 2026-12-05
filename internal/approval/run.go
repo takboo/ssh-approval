@@ -33,7 +33,64 @@ type SSHExecOptions struct {
 	Stderr    io.Writer
 }
 
-func loadAndVerifyActiveTask(stateDir, taskID string) (*TaskState, error) {
+func publicControlReason(msg string) string {
+	switch msg {
+	case "task expired",
+		"task agent socket unavailable",
+		"forwarded agent socket unavailable",
+		"forwarded agent unresponsive":
+		return msg
+	default:
+		return "task session is not active"
+	}
+}
+
+func checkTaskAvailability(ctx context.Context, taskDir string, state *TaskState, now time.Time) (string, error) {
+	if state.Status != StatusReady {
+		reason := fmt.Sprintf("task is not ready (status=%s)", state.Status)
+		return reason, fmt.Errorf("task %s is not ready (status=%s)", state.TaskID, state.Status)
+	}
+	if !now.Before(state.ExpiresAt) {
+		return "task has expired", fmt.Errorf("task %s has expired", state.TaskID)
+	}
+	wantAgentSock := filepath.Join(taskDir, AgentSockName)
+	if state.AgentSock != wantAgentSock {
+		return "task has unexpected agent socket path", fmt.Errorf("task %s has unexpected agent socket path", state.TaskID)
+	}
+	if SameSocketFile(state.AgentSock, state.DefaultAuthSock) {
+		return "task agent socket matches local default agent", fmt.Errorf("task %s agent socket matches local default agent", state.TaskID)
+	}
+	if err := VerifySocketIdentity(state.AgentSock, state.AgentSockDev, state.AgentSockIno); err != nil {
+		return "task agent socket unavailable", fmt.Errorf("task %s agent socket unavailable: %w", state.TaskID, err)
+	}
+	if !IsForwardedAgentName(state.ForwardedSock) {
+		return "task has invalid forwarded agent path", fmt.Errorf("task %s has invalid forwarded agent path", state.TaskID)
+	}
+	if SameSocketFile(state.ForwardedSock, state.DefaultAuthSock) {
+		return "task forwarded socket matches local default agent", fmt.Errorf("task %s forwarded socket matches local default agent", state.TaskID)
+	}
+	if err := VerifySocketIdentity(state.ForwardedSock, state.ForwardedSockDev, state.ForwardedSockIno); err != nil {
+		return "task forwarded agent unavailable", fmt.Errorf("task %s forwarded agent unavailable: %w", state.TaskID, err)
+	}
+
+	ctrlSock := filepath.Join(taskDir, ControlSockName)
+	if err := sendControlCommandContext(ctx, ctrlSock, "ping", 3*time.Second); err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return "", fmt.Errorf("task %s is not active: %w", state.TaskID, err)
+		}
+		var ctrlErr *controlResponseError
+		if errors.As(err, &ctrlErr) {
+			return publicControlReason(ctrlErr.msg), fmt.Errorf("task %s is not active: %w", state.TaskID, err)
+		}
+		return "task session is not active", fmt.Errorf("task %s is not active: %w", state.TaskID, err)
+	}
+	if !time.Now().UTC().Before(state.ExpiresAt) {
+		return "task has expired", fmt.Errorf("task %s has expired", state.TaskID)
+	}
+	return "", nil
+}
+
+func loadAndVerifyActiveTask(ctx context.Context, stateDir, taskID string) (*TaskState, error) {
 	if err := ValidateTaskID(taskID); err != nil {
 		return nil, err
 	}
@@ -49,35 +106,8 @@ func loadAndVerifyActiveTask(stateDir, taskID string) (*TaskState, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read task %s state: %w", taskID, err)
 	}
-	if state.Status != StatusReady {
-		return nil, fmt.Errorf("task %s is not ready (status=%s)", taskID, state.Status)
-	}
-	if !time.Now().UTC().Before(state.ExpiresAt) {
-		return nil, fmt.Errorf("task %s has expired", taskID)
-	}
-	wantAgentSock := filepath.Join(taskDir, AgentSockName)
-	if state.AgentSock != wantAgentSock {
-		return nil, fmt.Errorf("task %s has unexpected agent socket path", taskID)
-	}
-	if SameSocketFile(state.AgentSock, state.DefaultAuthSock) {
-		return nil, fmt.Errorf("task %s agent socket matches local default agent", taskID)
-	}
-	if err := VerifySocketIdentity(state.AgentSock, state.AgentSockDev, state.AgentSockIno); err != nil {
-		return nil, fmt.Errorf("task %s agent socket unavailable: %w", taskID, err)
-	}
-	if !IsForwardedAgentName(state.ForwardedSock) {
-		return nil, fmt.Errorf("task %s has invalid forwarded agent path", taskID)
-	}
-	if SameSocketFile(state.ForwardedSock, state.DefaultAuthSock) {
-		return nil, fmt.Errorf("task %s forwarded socket matches local default agent", taskID)
-	}
-	if err := VerifySocketIdentity(state.ForwardedSock, state.ForwardedSockDev, state.ForwardedSockIno); err != nil {
-		return nil, fmt.Errorf("task %s forwarded agent unavailable: %w", taskID, err)
-	}
-
-	ctrlSock := filepath.Join(taskDir, ControlSockName)
-	if err := sendControlCommand(ctrlSock, "ping", 3*time.Second); err != nil {
-		return nil, fmt.Errorf("task %s is not active: %w", taskID, err)
+	if _, err := checkTaskAvailability(ctx, taskDir, state, time.Now().UTC()); err != nil {
+		return nil, err
 	}
 	return state, nil
 }
@@ -90,7 +120,7 @@ func Run(ctx context.Context, opts RunOptions) (int, error) {
 		return 1, errors.New("command program is required")
 	}
 	stateDir := ResolveStateDir(opts.StateDir)
-	state, err := loadAndVerifyActiveTask(stateDir, opts.TaskID)
+	state, err := loadAndVerifyActiveTask(ctx, stateDir, opts.TaskID)
 	if err != nil {
 		return 1, err
 	}
@@ -128,7 +158,7 @@ func Run(ctx context.Context, opts RunOptions) (int, error) {
 // and `ssh -G` preflight guard to every Git-spawned SSH connection.
 func SSHExec(ctx context.Context, opts SSHExecOptions) (int, error) {
 	stateDir := ResolveStateDir(opts.StateDir)
-	state, err := loadAndVerifyActiveTask(stateDir, opts.TaskID)
+	state, err := loadAndVerifyActiveTask(ctx, stateDir, opts.TaskID)
 	if err != nil {
 		return 1, err
 	}

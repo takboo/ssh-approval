@@ -1,6 +1,6 @@
 # 安全边界
 
-ssh-approval 的设计面向同一位使用者控制的两台可信 Mac。**执行端**运行 Git、SSH 或开发工具，**审批端**运行用户选定的现有 SSH agent。当前 Go CLI 已实现 `open` / `run` / `close` 与双跳回连辅助命令 `approve` / `receive`（已完成本机 OpenSSH 回环自动化验证；双机实机、人工弹窗与 Herdr 重连尚未验收）。以下边界适用于转发功能的实现与审查。
+ssh-approval 的设计面向同一位使用者控制的两台可信 Mac。**执行端**运行 Git、SSH 或开发工具，**审批端**运行用户选定的现有 SSH agent。当前 Go CLI 已实现 `open` / `status` / `run` / `close` 与双跳回连辅助命令 `approve` / `receive`（已完成本机 OpenSSH 回环自动化验证；双机实机、人工弹窗与 Herdr 重连尚未验收）。以下边界适用于转发功能的实现与审查。
 
 - **密钥与弹窗。** 私钥运算由现有 agent 执行。工具只传递 agent 协议请求和响应，无需接触密码库主密码或导出私钥。是否逐次弹窗由 agent 自身的设置决定；“批准这次 SSH 身份认证”也不能证明用户批准了连接中的每条命令。
 - **持有 socket 的权限。** 同一 macOS 用户下的其他进程，以及具备相应系统权限的管理员，可能访问有效 socket 并发起签名。任务 ID、命令包装和主机选项帮助正确选择连接；需要限制仓库、目标账户或命令的权限，应在目标服务或凭据上实施。目的地的密码学约束依赖代理和客户端对相关协议的支持。[OpenSSH agent 约束](https://www.openssh.org/agent-restrict.html)

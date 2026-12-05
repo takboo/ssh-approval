@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 )
 
@@ -25,17 +26,50 @@ func ResolveStateDir(stateDir string) string {
 	return DefaultStateDir()
 }
 
+// trimTrailingDirLookup strips trailing path separators and "/." components so
+// O_NOFOLLOW checks the directory entry itself without collapsing ".." or
+// intermediate path segments before kernel lookup.
+func trimTrailingDirLookup(dir string) string {
+	p := dir
+	for {
+		switch {
+		case len(p) > 1 && strings.HasSuffix(p, "/"):
+			p = p[:len(p)-1]
+		case p == "/.":
+			return "/"
+		case len(p) > 2 && strings.HasSuffix(p, "/."):
+			p = p[:len(p)-2]
+		default:
+			return p
+		}
+	}
+}
+
+// hasDotDotSegment reports whether any '/'-separated segment of dir is "..".
+func hasDotDotSegment(dir string) bool {
+	for _, seg := range strings.Split(dir, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
 func openVerifiedDirFD(dir string) (*os.File, os.FileInfo, error) {
 	if dir == "" {
 		return nil, nil, errors.New("directory path is empty")
 	}
-	f, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
+	if hasDotDotSegment(dir) {
+		return nil, nil, fmt.Errorf("refusing directory path %q containing '..'", dir)
+	}
+	target := trimTrailingDirLookup(dir)
+	f, err := os.OpenFile(target, os.O_RDONLY|syscall.O_DIRECTORY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		if errors.Is(err, syscall.ELOOP) {
-			return nil, nil, fmt.Errorf("refusing symlink directory %q", dir)
+			return nil, nil, fmt.Errorf("refusing symlink directory %q", target)
 		}
 		if errors.Is(err, syscall.ENOTDIR) {
-			return nil, nil, fmt.Errorf("path %q is not a directory", dir)
+			return nil, nil, fmt.Errorf("path %q is not a directory", target)
 		}
 		return nil, nil, err
 	}
@@ -47,11 +81,11 @@ func openVerifiedDirFD(dir string) (*os.File, os.FileInfo, error) {
 	st, ok := fi.Sys().(*syscall.Stat_t)
 	if !ok || !fi.IsDir() {
 		_ = f.Close()
-		return nil, nil, fmt.Errorf("path %q is not a directory", dir)
+		return nil, nil, fmt.Errorf("path %q is not a directory", target)
 	}
 	if st.Uid != uint32(os.Geteuid()) {
 		_ = f.Close()
-		return nil, nil, fmt.Errorf("directory %q is owned by uid %d, expected %d", dir, st.Uid, os.Geteuid())
+		return nil, nil, fmt.Errorf("directory %q is owned by uid %d, expected %d", target, st.Uid, os.Geteuid())
 	}
 	return f, fi, nil
 }
@@ -65,7 +99,7 @@ func VerifyOwnedDir(dir string) error {
 	}
 	defer f.Close()
 	if fi.Mode().Perm()&0o022 != 0 {
-		return fmt.Errorf("directory %q has unsafe permissions %04o", dir, fi.Mode().Perm())
+		return fmt.Errorf("directory %q has unsafe permissions %04o", trimTrailingDirLookup(dir), fi.Mode().Perm())
 	}
 	return nil
 }
@@ -76,6 +110,7 @@ func EnsureStateDir(dir string) error {
 	if dir == "" {
 		return errors.New("state directory is empty")
 	}
+	dir = trimTrailingDirLookup(dir)
 	err := VerifyOwnedDir(dir)
 	if err == nil {
 		return nil

@@ -320,6 +320,11 @@ func serveControl(
 					onClose(false)
 					return
 				}
+				if !time.Now().UTC().Before(expiresAt) {
+					_, _ = c.Write([]byte("ERR task expired\n"))
+					onClose(false)
+					return
+				}
 				_, _ = c.Write([]byte("OK\n"))
 			case "close":
 				_, _ = c.Write([]byte("OK\n"))

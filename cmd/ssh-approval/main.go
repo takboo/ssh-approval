@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"ssh-approval/internal/approval"
 )
@@ -21,6 +23,7 @@ const usage = `Usage: ssh-approval <command> [options]
 
 Commands:
   open      Trigger approver callback and open a task-scoped agent session
+  status    Inspect an open task's availability, metadata, and remaining TTL
   run       Run a command bound to an open task's forwarded SSH agent
   close     Close a task and clean up its forwarded session and state
   approve   Approver forced-command helper (validates trigger and calls back)
@@ -52,6 +55,8 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 	switch args[0] {
 	case "open":
 		return runOpen(ctx, args[1:], stdout, stderr)
+	case "status":
+		return runStatus(ctx, args[1:], stdout, stderr)
 	case "run":
 		return runExec(ctx, args[1:], stdin, stdout, stderr)
 	case "close":
@@ -103,6 +108,103 @@ func runOpen(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, taskID)
 	return 0
+}
+
+func runStatus(ctx context.Context, args []string, stdout, stderr io.Writer) int {
+	var opts approval.StatusOptions
+	var jsonOut bool
+	var positional []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--state-dir":
+			if i+1 >= len(args) || args[i+1] == "" {
+				fmt.Fprintln(stderr, "status: --state-dir requires a value")
+				return 2
+			}
+			i++
+			opts.StateDir = args[i]
+		case strings.HasPrefix(arg, "--state-dir="):
+			val := strings.TrimPrefix(arg, "--state-dir=")
+			if val == "" {
+				fmt.Fprintln(stderr, "status: --state-dir requires a value")
+				return 2
+			}
+			opts.StateDir = val
+		case arg == "--json":
+			jsonOut = true
+		case len(arg) > 0 && arg[0] == '-':
+			fmt.Fprintf(stderr, "status: unknown flag %q\n", arg)
+			return 2
+		default:
+			positional = append(positional, arg)
+		}
+	}
+	if len(positional) != 1 {
+		fmt.Fprintln(stderr, "status: usage: ssh-approval status <taskID> [--state-dir <path>] [--json]")
+		return 2
+	}
+	opts.TaskID = positional[0]
+
+	st, err := approval.Status(ctx, opts)
+	if err != nil {
+		fmt.Fprintf(stderr, "status: %v\n", err)
+		return 1
+	}
+
+	if jsonOut {
+		enc := json.NewEncoder(stdout)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(st); err != nil {
+			fmt.Fprintln(stderr, "status: write output failed")
+			return 1
+		}
+	} else {
+		var b strings.Builder
+		fmt.Fprintf(&b, "task_id: %s\n", sanitizePlainField(st.TaskID))
+		fmt.Fprintf(&b, "via: %s\n", sanitizePlainField(st.Via))
+		fmt.Fprintf(&b, "host: %s\n", sanitizePlainField(st.Host))
+		fmt.Fprintf(&b, "state: %s\n", sanitizePlainField(st.State))
+		fmt.Fprintf(&b, "available: %t\n", st.Available)
+		fmt.Fprintf(&b, "remaining: %s\n", sanitizePlainField(st.Remaining))
+		fmt.Fprintf(&b, "expires_at: %s\n", st.ExpiresAt.UTC().Format(time.RFC3339))
+		if !st.Available {
+			fmt.Fprintf(&b, "reason: %s\n", sanitizePlainField(st.Reason))
+		}
+		if _, err := io.WriteString(stdout, b.String()); err != nil {
+			fmt.Fprintln(stderr, "status: write output failed")
+			return 1
+		}
+	}
+	if !st.Available {
+		return 1
+	}
+	return 0
+}
+
+func sanitizePlainField(s string) string {
+	if !strings.ContainsFunc(s, unicode.IsControl) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s) + 8)
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			switch r {
+			case '\n':
+				b.WriteString(`\n`)
+			case '\r':
+				b.WriteString(`\r`)
+			case '\t':
+				b.WriteString(`\t`)
+			default:
+				fmt.Fprintf(&b, `\x%02x`, r)
+			}
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 func runExec(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {

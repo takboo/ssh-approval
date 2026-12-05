@@ -53,6 +53,7 @@ ssh-approval close <任务ID>
 - 并发双任务：关闭任务 1 后任务 1 失败并清理，任务 2 仍可通过指定 agent 完成签名。
 - 硬到期（`--ttl 5s` / `-race` 下 `10s`）：到期前 `run` 成功且不续期，到期后自动回收并在后续 `run` 返回非零失败；`--ttl 0s`/`< 1s`/`31m`、TTL 溢出值、仅查最近一层 `sshd`（不回溯外层 SSH 会话）、祖先 `sshd` 探测不可用、路径穿越、FIFO `state.json` 不阻塞、符号链接目录/`state.json`/临时文件、残留活跃转发 socket 与目录内非预期文件均被拒绝且保留现场。
 - 多密钥 agent 精确选钥（`TestE2EMultiKeyAgentSelection`）：审批端模拟 agent 持有 10 把 Ed25519 密钥，执行端与目标端 `sshd` 均设置 `MaxAuthTries=6` 且仅授权第 8 把密钥；`ssh_config` 为两者配置 `IdentityFile <key8.pub>` + `IdentitiesOnly yes`（磁盘同目录故意保留对应私钥 `key8`），`open` 与后续 `run`（`ssh` 及 `GIT_SSH_COMMAND`）均通过第 8 把密钥成功且默认 agent 签名次数为 `0`；另设仅授权第 2 把密钥的目标配合 `IdentityFile <key1.pub>` + `IdentitiesOnly yes` 证实 OpenSSH 不会回退尝试 agent 中未列出的其他密钥；审批端拒绝时非零失败且绝不回退到磁盘同级私钥或默认 agent，`close` 彻底清理；单测同步覆盖合法 `.pub` 及多行远端命令放行，以及私钥、含 `PRIVATE KEY`/截断或混合非法密钥的 `.pub`、符号链接/FIFO/`..` 穿越、展开 `~/` 后含 `%`/`$`/控制字符、尾随空格/CR 与选项/目标内嵌换行拒绝。
+- 任务状态查询（`status` / `--json`、`TestStatus`、`TestStatusCLI`、`TestE2EStatus`）：活跃任务返回退出码 `0` 与 `via`/`host`/`state`/`available`/`remaining`/`expires_at`（不暴露令牌哈希或内部 socket/配置路径，且零签名、不续期硬 TTL）；断线、硬到期、不可用或已关闭任务返回退出码 `1` 且本地默认 agent 签名次数为 `0`；符号链接、不安全权限与 FIFO `state.json` 均快速 fail-closed。
 
 以上仅覆盖本机回环自动化证据；下表记录两台真机 `A → B` 与 `B → A` 两个方向的核心实机验证结果，其余未测项（`status`、Git 只读、Herdr 重连、实机断线/超时/并发等）均保持 `待测`。
 

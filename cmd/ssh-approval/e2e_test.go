@@ -23,6 +23,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"ssh-approval/internal/approval"
 )
 
 const (
@@ -1210,4 +1212,215 @@ Host target-unlisted
 	}
 	waitForGone(t, filepath.Join(env.stateDir, taskID), 2*time.Second)
 	waitForGone(t, st.ForwardedSock, 2*time.Second)
+}
+
+func TestE2EStatus(t *testing.T) {
+	t.Run("active_json_non_renewal_and_closed", func(t *testing.T) {
+		env := newE2EEnv(t, false)
+		stdout, stderr, code := env.runCLI(
+			"open", "--via", "approver", "--host", "target",
+			"--ssh-config", env.sshConfig, "--state-dir", env.stateDir,
+		)
+		if code != 0 {
+			t.Fatalf("open failed (code=%d): %s", code, stderr)
+		}
+		taskID := strings.TrimSpace(stdout)
+		stBefore := env.readTaskState(taskID)
+		signsAfterOpen := env.approverAgent.SignCount()
+		if signsAfterOpen < 1 || env.defaultAgent.SignCount() != 0 {
+			t.Fatalf("unexpected signs after open: approver=%d default=%d", signsAfterOpen, env.defaultAgent.SignCount())
+		}
+
+		assertNoInternalLeaks := func(out string) {
+			t.Helper()
+			for _, secret := range []string{
+				stBefore.AgentSock, stBefore.ForwardedSock, env.defaultAgent.Sock(), env.sshConfig,
+				"token_sha256", "agent_sock", "forwarded_sock", "default_auth_sock", "ssh_config",
+			} {
+				if secret != "" && strings.Contains(out, secret) {
+					t.Errorf("status output leaked %q:\n%s", secret, out)
+				}
+			}
+		}
+
+		// Plain status must exit 0, report metadata, omit reason, and trigger zero signing.
+		stdout, stderr, code = env.runCLI("status", taskID, "--state-dir", env.stateDir)
+		if code != 0 || stderr != "" {
+			t.Fatalf("plain status failed: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+		}
+		for _, wantLine := range []string{
+			"task_id: " + taskID + "\n",
+			"via: approver\n",
+			"host: target\n",
+			"state: ready\n",
+			"available: true\n",
+			"remaining: ",
+			"expires_at: " + stBefore.ExpiresAt.UTC().Format(time.RFC3339) + "\n",
+		} {
+			if !strings.Contains(stdout, wantLine) {
+				t.Errorf("plain status missing %q:\n%s", wantLine, stdout)
+			}
+		}
+		if strings.Contains(stdout, "reason:") {
+			t.Errorf("active plain status must omit reason:\n%s", stdout)
+		}
+		assertNoInternalLeaks(stdout)
+		if env.approverAgent.SignCount() != signsAfterOpen || env.defaultAgent.SignCount() != 0 {
+			t.Fatalf("plain status triggered signing: approver=%d (want %d) default=%d", env.approverAgent.SignCount(), signsAfterOpen, env.defaultAgent.SignCount())
+		}
+
+		// JSON status (flags before taskID) must exit 0 and match TaskStatus schema.
+		stdout, stderr, code = env.runCLI("status", "--json", "--state-dir="+env.stateDir, taskID)
+		if code != 0 || stderr != "" {
+			t.Fatalf("json status failed: code=%d stderr=%q stdout=%q", code, stderr, stdout)
+		}
+		assertNoInternalLeaks(stdout)
+		var js1 approval.TaskStatus
+		if err := json.Unmarshal([]byte(stdout), &js1); err != nil {
+			t.Fatalf("unmarshal json status #1: %v (raw=%q)", err, stdout)
+		}
+		if js1.TaskID != taskID || js1.Via != "approver" || js1.Host != "target" ||
+			js1.State != approval.StatusReady || !js1.Available || js1.Reason != "" ||
+			js1.RemainingSeconds <= 0 || !js1.ExpiresAt.Equal(stBefore.ExpiresAt.UTC()) {
+			t.Fatalf("unexpected json status #1: %+v", js1)
+		}
+		if env.approverAgent.SignCount() != signsAfterOpen || env.defaultAgent.SignCount() != 0 {
+			t.Fatalf("json status triggered signing: approver=%d (want %d) default=%d", env.approverAgent.SignCount(), signsAfterOpen, env.defaultAgent.SignCount())
+		}
+
+		// Repeated status + run must never renew hard TTL.
+		if out, se, rc := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "ok1"); rc != 0 || strings.TrimSpace(out) != "ok1" {
+			t.Fatalf("run #1 failed: code=%d stdout=%q stderr=%q", rc, out, se)
+		}
+		time.Sleep(1100 * time.Millisecond)
+		if out, se, rc := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "ok2"); rc != 0 || strings.TrimSpace(out) != "ok2" {
+			t.Fatalf("run #2 failed: code=%d stdout=%q stderr=%q", rc, out, se)
+		}
+		stdout, stderr, code = env.runCLI("status", taskID, "--state-dir", env.stateDir, "--json")
+		if code != 0 || stderr != "" {
+			t.Fatalf("json status #2 failed: code=%d stderr=%q", code, stderr)
+		}
+		var js2 approval.TaskStatus
+		if err := json.Unmarshal([]byte(stdout), &js2); err != nil {
+			t.Fatalf("unmarshal json status #2: %v", err)
+		}
+		stAfter := env.readTaskState(taskID)
+		if !stAfter.ExpiresAt.Equal(stBefore.ExpiresAt) || !js2.ExpiresAt.Equal(stBefore.ExpiresAt.UTC()) {
+			t.Fatalf("hard TTL changed across status+run: before=%s state=%s status=%s", stBefore.ExpiresAt, stAfter.ExpiresAt, js2.ExpiresAt)
+		}
+		if js2.RemainingSeconds > js1.RemainingSeconds {
+			t.Fatalf("remaining_seconds increased: before=%d after=%d", js1.RemainingSeconds, js2.RemainingSeconds)
+		}
+		if env.defaultAgent.SignCount() != 0 {
+			t.Fatalf("defaultAgent signed: %d", env.defaultAgent.SignCount())
+		}
+
+		// Close task and verify status reports closed/absent with exit 1.
+		if _, stderr, code = env.runCLI("close", taskID, "--state-dir", env.stateDir); code != 0 {
+			t.Fatalf("close failed (code=%d): %s", code, stderr)
+		}
+		waitForGone(t, filepath.Join(env.stateDir, taskID), 2*time.Second)
+		waitForGone(t, stBefore.ForwardedSock, 2*time.Second)
+
+		for _, args := range [][]string{
+			{"status", taskID, "--state-dir", env.stateDir},
+			{"status", taskID, "--state-dir", env.stateDir, "--json"},
+		} {
+			so, se, rc := env.runCLI(args...)
+			if rc != 1 || so != "" || !strings.Contains(se, "closed or does not exist") {
+				t.Fatalf("closed %v: code=%d stdout=%q stderr=%q", args, rc, so, se)
+			}
+		}
+		if env.defaultAgent.SignCount() != 0 {
+			t.Fatalf("defaultAgent signed after close: %d", env.defaultAgent.SignCount())
+		}
+	})
+
+	t.Run("unavailable_after_approver_disconnect", func(t *testing.T) {
+		env := newE2EEnv(t, false)
+		stdout, stderr, code := env.runCLI(
+			"open", "--via", "approver", "--host", "target",
+			"--ssh-config", env.sshConfig, "--state-dir", env.stateDir,
+		)
+		if code != 0 {
+			t.Fatalf("open failed (code=%d): %s", code, stderr)
+		}
+		taskID := strings.TrimSpace(stdout)
+		st := env.readTaskState(taskID)
+
+		if _, stderr, code := env.runCLI("status", taskID, "--state-dir", env.stateDir); code != 0 {
+			t.Fatalf("pre-disconnect status failed (code=%d): %s", code, stderr)
+		}
+
+		// Shut down approverAgent; status ping detects unresponsive agent, reports
+		// structured available=false with exit 1, and triggers receive teardown.
+		env.approverAgent.Close()
+
+		stdout, stderr, code = env.runCLI("status", taskID, "--state-dir", env.stateDir, "--json")
+		if code != 1 || stderr != "" {
+			t.Fatalf("post-disconnect status: code=%d stdout=%q stderr=%q, want code=1 empty stderr", code, stdout, stderr)
+		}
+		var js approval.TaskStatus
+		if err := json.Unmarshal([]byte(stdout), &js); err != nil {
+			t.Fatalf("unmarshal post-disconnect status: %v (raw=%q)", err, stdout)
+		}
+		if js.Available || js.Reason == "" || js.TaskID != taskID || js.Via != "approver" || js.Host != "target" {
+			t.Fatalf("unexpected post-disconnect status: %+v", js)
+		}
+		if strings.Contains(stdout, st.AgentSock) || strings.Contains(stdout, st.ForwardedSock) {
+			t.Errorf("post-disconnect status leaked internal socket paths: %s", stdout)
+		}
+
+		waitForGone(t, filepath.Join(env.stateDir, taskID), 3*time.Second)
+		waitForGone(t, st.ForwardedSock, 3*time.Second)
+
+		if so, se, rc := env.runCLI("status", taskID, "--state-dir", env.stateDir); rc != 1 || so != "" || !strings.Contains(se, "closed or does not exist") {
+			t.Fatalf("status after teardown: code=%d stdout=%q stderr=%q", rc, so, se)
+		}
+		if env.defaultAgent.SignCount() != 0 {
+			t.Fatalf("defaultAgent signed: %d", env.defaultAgent.SignCount())
+		}
+	})
+
+	t.Run("unavailable_after_hard_expiry", func(t *testing.T) {
+		env := newE2EEnv(t, false)
+		ttlFlag := "5s"
+		if cliRaceEnabled {
+			ttlFlag = "10s"
+		}
+		stdout, stderr, code := env.runCLI(
+			"open", "--via", "approver", "--host", "target",
+			"--ssh-config", env.sshConfig, "--state-dir", env.stateDir, "--ttl", ttlFlag,
+		)
+		if code != 0 {
+			t.Fatalf("open short ttl failed (code=%d): %s", code, stderr)
+		}
+		taskID := strings.TrimSpace(stdout)
+		stBefore := env.readTaskState(taskID)
+
+		stdout, stderr, code = env.runCLI("status", taskID, "--state-dir", env.stateDir, "--json")
+		if code != 0 || stderr != "" {
+			t.Fatalf("pre-expiry status failed: code=%d stderr=%q", code, stderr)
+		}
+		var js approval.TaskStatus
+		if err := json.Unmarshal([]byte(stdout), &js); err != nil {
+			t.Fatalf("unmarshal pre-expiry status: %v", err)
+		}
+		if !js.Available || !js.ExpiresAt.Equal(stBefore.ExpiresAt.UTC()) {
+			t.Fatalf("unexpected pre-expiry status: %+v", js)
+		}
+
+		if rem := time.Until(stBefore.ExpiresAt); rem > 0 {
+			time.Sleep(rem + 500*time.Millisecond)
+		}
+		waitForGone(t, filepath.Join(env.stateDir, taskID), 3*time.Second)
+		waitForGone(t, stBefore.ForwardedSock, 3*time.Second)
+
+		if so, se, rc := env.runCLI("status", taskID, "--state-dir", env.stateDir); rc != 1 || so != "" || !strings.Contains(se, "closed or does not exist") {
+			t.Fatalf("post-expiry status: code=%d stdout=%q stderr=%q", rc, so, se)
+		}
+		if env.defaultAgent.SignCount() != 0 {
+			t.Fatalf("defaultAgent signed: %d", env.defaultAgent.SignCount())
+		}
+	})
 }

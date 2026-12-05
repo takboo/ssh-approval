@@ -29,7 +29,7 @@
 | 变更面 | 必跑命令 | 关键失败断言 | 证据等级 |
 | --- | --- | --- | --- |
 | 文档（`docs/`、`**/README.md`、`AGENTS.md`、`SECURITY.md`） | `mise exec -- go run ./tools/doccheck` | 零失效本地链接、合法 `#anchor` 标题锚点、`internal/*` 非空 `README.md`、零孤儿 L3 RFC 且符合状态与退场横幅 | 本地行为（Local Behavioral） |
-| Go 核心代码与 CLI（`cmd/`、`internal/`、`go.mod`） | `mise exec -- go vet ./...`；`mise exec -- go test -race -timeout 120s ./...`；`mise run build` | `open`/`run`/`close`/`approve`/`receive` 状态机、两次复用、审批拒绝无回退、断线与硬到期清理、并发隔离及路径归属校验全部通过 | 本地行为（Local Behavioral） |
+| Go 核心代码与 CLI（`cmd/`、`internal/`、`go.mod`） | `mise exec -- go vet ./...`；`mise exec -- go test -race -timeout 120s ./...`；`mise run build` | `open`/`status`/`run`/`close`/`approve`/`receive` 状态机、状态只读零签名不续期、两次复用、审批拒绝无回退、断线与硬到期清理、并发隔离及路径归属校验全部通过 | 本地行为（Local Behavioral） |
 | 工具链、门禁与安全脚本（`tools/`、`scripts/`、`.githooks/`、`mise.toml`、`.github/`） | `mise run check` | `gofmt` 无漂移、`go vet` / `go test` / `doccheck` / `build` 通过、Git hooks 拦截私密路径/密钥/冲突标记、暂存区无敏感信息泄露 | 本地行为（Local Behavioral） |
 | 双机互通、人工弹窗或 Herdr 重连行为 | 按[活动计划](plans/task-approval.md)验收表分方向（`A → B`、`B → A`）记录脱敏结果 | 受限触发拒绝越权命令与转发、审批端人工允许/拒绝可区分且无回退、关闭/超时后资源彻底回收 | 真实集成（Real Integration） / 人工验收（Human Acceptance） |
 
