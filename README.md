@@ -27,4 +27,38 @@ ssh-approval close "$task_id"
 
 开发构建的版本输出为 `ssh-approval dev`，也接受 `--version`。参与开发时运行 `mise run setup` 为当前仓库启用 Git hooks。已有自定义 hooks 时，setup 会提示如何保留原配置。`mise run check` 运行工程检查，`mise run build` 生成 `bin/ssh-approval`。运行这个 Go CLI 无需 Python。
 
+## 安装与发布
+
+### 通过 Homebrew 安装
+
+当公开 GitHub Release 与 `takboo/homebrew-tap` 仓库发布后，可在 macOS 与 Linux 上通过 Homebrew 安装：
+
+```sh
+brew install takboo/tap/ssh-approval
+ssh-approval version
+ssh-approval --help
+```
+
+### 手动下载并校验 Release 压缩包
+
+每个 GitHub Release 提供 `darwin`/`linux` × `arm64`/`amd64` 四个预编译归档与 `SHA256SUMS`。下载目标平台归档及 `SHA256SUMS` 后先校验哈希，再解压运行：
+
+```sh
+# macOS
+shasum -a 256 -c --ignore-missing SHA256SUMS
+# Linux
+sha256sum -c --ignore-missing SHA256SUMS
+
+tar -xzf ssh-approval_<version>_<os>_<arch>.tar.gz
+./ssh-approval_<version>_<os>_<arch>/ssh-approval version
+```
+
+### 维护者标签发布前置条件
+
+推送符合 `vX.Y.Z`（正式版）或 `vX.Y.Z-<pre>`（预发布）格式的 tag 将触发 `.github/workflows/release.yml`：完成双平台检查后构建四平台归档、校验 `SHA256SUMS` 并创建 GitHub Release；仅正式版 tag 会更新 Homebrew Tap Formula。首次公开自动化发布前，维护者需手工完成三项外部准备：
+
+1. 将 `takboo/ssh-approval` 设为 **Public** 仓库（以便 Homebrew 无需鉴权下载 Release tarball）；
+2. 创建并初始化公开仓库 `takboo/homebrew-tap`；
+3. 在 `takboo/ssh-approval` 仓库 Secrets 中配置仅授予 `takboo/homebrew-tap` `Contents: Read and write` 权限的 Fine-grained PAT（`HOMEBREW_TAP_TOKEN`）。
+
 从[文档导航](docs/README.md)进入工作流与交接。从[安全边界](SECURITY.md)了解访问转发 socket 的实际权限。本项目采用 [MIT 许可证](LICENSE)。

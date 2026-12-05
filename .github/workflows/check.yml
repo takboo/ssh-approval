@@ -6,8 +6,12 @@ permissions:
 
 jobs:
   check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -17,6 +21,30 @@ jobs:
         with:
           version: "2026.12.0"
           install_args: "--locked go gitleaks"
-      - run: mise run check
+      - name: Run repository checks
+        run: mise run check
+      - name: Smoke-test 4-target release packaging and Formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          out_dir="${RUNNER_TEMP}/release-smoke"
+          rm -rf "$out_dir"
+          mise exec -- go run ./tools/release \
+            --version v0.0.0-ci \
+            --repo takboo/ssh-approval \
+            --out-dir "$out_dir"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "$out_dir" && sha256sum -c SHA256SUMS)
+          else
+            (cd "$out_dir" && shasum -a 256 -c SHA256SUMS)
+          fi
+          if command -v ruby >/dev/null 2>&1; then
+            ruby -c "$out_dir/Formula/ssh-approval.rb"
+          elif [ "${RUNNER_OS}" = "macOS" ]; then
+            echo "ruby is required on macOS runner to validate Formula syntax" >&2
+            exit 1
+          fi
+          rm -rf "$out_dir"
       - name: Scan Git history for secrets
+        if: matrix.os == 'ubuntu-latest'
         run: mise exec -- scripts/check-secrets ci

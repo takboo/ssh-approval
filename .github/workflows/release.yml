@@ -1,0 +1,234 @@
+name: Release
+on:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+      - 'v[0-9]+.[0-9]+.[0-9]+-*'
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: "2026.12.0"
+          install_args: "--locked go gitleaks"
+      - name: Validate release tag format
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "Invalid release tag format: ${GITHUB_REF_NAME}" >&2
+            exit 1
+          fi
+      - name: Run repository checks
+        run: mise run check
+      - name: Scan Git history for secrets
+        if: matrix.os == 'ubuntu-latest'
+        run: mise exec -- scripts/check-secrets ci
+
+  release:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: "2026.12.0"
+          install_args: "--locked go gitleaks"
+      - name: Build, package, and verify release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "Invalid release tag format: ${version}" >&2
+            exit 1
+          fi
+          version_no_v="${version#v}"
+          dist_dir="${RUNNER_TEMP}/dist"
+          verify_dir="${RUNNER_TEMP}/verify-bin"
+          rm -rf "$dist_dir" "$verify_dir"
+
+          mise exec -- go run ./tools/release \
+            --version "$version" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --out-dir "$dist_dir"
+
+          (cd "$dist_dir" && sha256sum -c SHA256SUMS)
+
+          mkdir -p "$verify_dir"
+          tar -xzf "${dist_dir}/ssh-approval_${version_no_v}_linux_amd64.tar.gz" -C "$verify_dir"
+          bin="${verify_dir}/ssh-approval_${version_no_v}_linux_amd64/ssh-approval"
+          got_version="$("$bin" version)"
+          if [ "$got_version" != "ssh-approval ${version}" ]; then
+            echo "Unexpected binary version output: ${got_version}" >&2
+            exit 1
+          fi
+          "$bin" --help >/dev/null
+          rm -rf "$verify_dir"
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME}"
+          version_no_v="${version#v}"
+          dist_dir="${RUNNER_TEMP}/dist"
+
+          args=(
+            release create "$version"
+            --repo "${GITHUB_REPOSITORY}"
+            --verify-tag
+            --generate-notes
+            --title "$version"
+          )
+          if [[ "$version" == *-* ]]; then
+            args+=(--prerelease)
+          fi
+
+          gh "${args[@]}" \
+            "${dist_dir}/ssh-approval_${version_no_v}_darwin_arm64.tar.gz" \
+            "${dist_dir}/ssh-approval_${version_no_v}_darwin_amd64.tar.gz" \
+            "${dist_dir}/ssh-approval_${version_no_v}_linux_arm64.tar.gz" \
+            "${dist_dir}/ssh-approval_${version_no_v}_linux_amd64.tar.gz" \
+            "${dist_dir}/SHA256SUMS"
+
+  publish-homebrew:
+    needs: release
+    if: "!contains(github.ref_name, '-')"
+    concurrency:
+      group: homebrew-tap-ssh-approval
+      cancel-in-progress: false
+      queue: max
+    runs-on: macos-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: "2026.12.0"
+          install_args: "--locked go gitleaks"
+      - name: Verify HOMEBREW_TAP_TOKEN secret is configured
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not configured. Create a fine-grained PAT scoped only to takboo/homebrew-tap with Contents: Read and write, then store it as repository secret HOMEBREW_TAP_TOKEN." >&2
+            exit 1
+          fi
+      - name: Download SHA256SUMS from published GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          checksum_dir="${RUNNER_TEMP}/checksums"
+          rm -rf "$checksum_dir"
+          mkdir -p "$checksum_dir"
+          gh release download "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --pattern SHA256SUMS \
+            --dir "$checksum_dir" \
+            --clobber
+      - name: Render and validate Homebrew Formula
+        shell: bash
+        run: |
+          set -euo pipefail
+          formula_dir="${RUNNER_TEMP}/Formula"
+          formula_path="${formula_dir}/ssh-approval.rb"
+          rm -rf "$formula_dir"
+          mkdir -p "$formula_dir"
+
+          mise exec -- go run ./tools/release \
+            --version "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --checksums "${RUNNER_TEMP}/checksums/SHA256SUMS" \
+            --formula-out "$formula_path"
+
+          ruby -c "$formula_path"
+      - name: Publish Formula to Homebrew tap
+        shell: bash
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          set -euo pipefail
+          askpass=""
+          tap_dir="${RUNNER_TEMP}/homebrew-tap"
+          formula_dir="${RUNNER_TEMP}/Formula"
+          checksums_dir="${RUNNER_TEMP}/checksums"
+          cleanup() {
+            if [ -n "$askpass" ]; then
+              rm -f "$askpass"
+            fi
+            rm -rf "$tap_dir" "$formula_dir" "$checksums_dir"
+          }
+          trap cleanup EXIT
+
+          rm -rf "$tap_dir"
+          askpass=$(mktemp "${RUNNER_TEMP}/git-askpass.XXXXXX")
+          cat >"$askpass" <<'EOF'
+          #!/bin/sh
+          case "$1" in
+            *Username*) printf '%s\n' "x-access-token" ;;
+            *Password*) printf '%s\n' "${HOMEBREW_TAP_TOKEN}" ;;
+            *) exit 1 ;;
+          esac
+          EOF
+          chmod 0700 "$askpass"
+          export GIT_ASKPASS="$askpass"
+          export GIT_TERMINAL_PROMPT=0
+
+          git -c credential.helper= clone --depth 1 https://github.com/takboo/homebrew-tap.git "$tap_dir"
+
+          mkdir -p "${tap_dir}/Formula"
+          env -u HOMEBREW_TAP_TOKEN -u GIT_ASKPASS \
+            mise exec -- go run ./tools/release \
+            --version "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --checksums "${checksums_dir}/SHA256SUMS" \
+            --formula-out "${tap_dir}/Formula/ssh-approval.rb" \
+            --no-downgrade
+          env -u HOMEBREW_TAP_TOKEN -u GIT_ASKPASS \
+            ruby -c "${tap_dir}/Formula/ssh-approval.rb"
+
+          git -C "$tap_dir" config user.name "github-actions[bot]"
+          git -C "$tap_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$tap_dir" add Formula/ssh-approval.rb
+          if git -C "$tap_dir" diff --cached --quiet; then
+            echo "No changes to Formula/ssh-approval.rb for ${GITHUB_REF_NAME}; skipping tap push."
+            exit 0
+          fi
+          git -C "$tap_dir" commit -m "ssh-approval ${GITHUB_REF_NAME}"
+          git -C "$tap_dir" -c credential.helper= push origin HEAD

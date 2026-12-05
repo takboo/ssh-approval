@@ -342,6 +342,6 @@ func detachStdStreams() {
 		return
 	}
 	defer devNull.Close()
-	_ = syscall.Dup2(int(devNull.Fd()), int(os.Stdout.Fd()))
-	_ = syscall.Dup2(int(devNull.Fd()), int(os.Stderr.Fd()))
+	_ = dupFD(int(devNull.Fd()), int(os.Stdout.Fd()))
+	_ = dupFD(int(devNull.Fd()), int(os.Stderr.Fd()))
 }
