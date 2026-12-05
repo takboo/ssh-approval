@@ -6,11 +6,11 @@
 
 | 原则 | 在这个项目中如何使用 |
 | --- | --- |
-| Outcome-Oriented Execution | 以无人值守任务实际完成 SSH 与 Git 远端签名验收为目标。各方向分别记录结果，Go 独立通过验收后退役旧原型。[上游原则](https://github.com/cursor/plugins/blob/main/pstack/skills/principle-outcome-oriented-execution/SKILL.md) |
+| Outcome-Oriented Execution | 以无人值守任务实际完成 SSH 与 Git 远端签名验收为目标，各方向分别记录脱敏结果。[上游原则](https://github.com/cursor/plugins/blob/main/pstack/skills/principle-outcome-oriented-execution/SKILL.md) |
 | Boundary Discipline | 在 CLI 参数、受限触发请求、回连 socket 和清理路径进入程序时核对来源与归属。内部逻辑处理已校验的任务、别名和到期时间，SSH 协议与签名交给原有工具。[上游原则](https://github.com/cursor/plugins/blob/main/pstack/skills/principle-boundary-discipline/SKILL.md) |
 | Build the Lever | 将“默认 agent 有没有误签、过期后能否再签、关闭一项有没有误伤另一项”做成可重复执行的行为测试。让评审者用同一入口复验。真实两机和人工弹窗保留独立验收记录。[上游原则](https://github.com/cursor/plugins/blob/main/pstack/skills/principle-build-the-lever/SKILL.md) |
 
-先通过 CLI 运行可重复的失败用例，做出最短可工作的实现，再核对输出、退出状态和资源归属。审查凭据路由时，让另一位审阅者复核拒绝、并发与清理的证据。用本机假 agent 通过测试，只记录本地结果；两台实机按方向分别验证，人在审批端实际允许或拒绝后再记录人工结果。技术验证、人工验收与对外发布分别登记。下一步从[活动计划](plans/task-approval.md)接手。
+先通过 CLI 运行可重复的失败用例，做出最短可工作的实现，再核对输出、退出状态和资源归属。审查凭据路由时，让另一位审阅者复核拒绝、并发与清理的证据。用本机假 agent 通过测试，只记录本地结果；两台实机按方向分别验证，人在审批端实际允许或拒绝后再记录人工结果。技术验证、人工验收与对外发布分别登记。新会话从[文档导航](README.md)接手。
 
 提交前运行 `mise run check`。CI 结果以对应提交的实际运行记录为准。验证中使用脱敏的命令和结果，操作真机时在本地记录资源归属，清理自己的测试任务后再交接。
 
@@ -31,7 +31,7 @@
 | 文档（`docs/`、`**/README.md`、`AGENTS.md`、`SECURITY.md`） | `mise exec -- go run ./tools/doccheck` | 零失效本地链接、合法 `#anchor` 标题锚点、`internal/*` 非空 `README.md`、零孤儿 L3 RFC 且符合状态与退场横幅 | 本地行为（Local Behavioral） |
 | Go 核心代码与 CLI（`cmd/`、`internal/`、`go.mod`） | `mise exec -- go vet ./...`；`mise exec -- go test -race -timeout 120s ./...`；`mise run build` | `open`/`status`/`run`/`close`/`approve`/`receive` 状态机、状态只读零签名不续期、两次复用、审批拒绝无回退、断线与硬到期清理、并发隔离及路径归属校验全部通过 | 本地行为（Local Behavioral） |
 | 工具链、门禁与安全脚本（`tools/`、`scripts/`、`.githooks/`、`mise.toml`、`.github/`） | `mise run check`；`mise exec -- go test -v ./tools/release ./tools/doccheck`；四平台打包冒烟（`mise exec -- go run ./tools/release --version v0.0.0-test --repo takboo/ssh-approval --out-dir <tmp>` + `SHA256SUMS` 校验 + `ruby -c <tmp>/Formula/ssh-approval.rb`） | `gofmt` 无漂移、`go vet` / `go test` / `doccheck` / `build` 通过、Git hooks 拦截私密路径/密钥/冲突标记、暂存区无敏感信息泄露、四平台产物与 `SHA256SUMS` 一致且 Formula 通过 `ruby -c` 语法校验 | 本地行为（Local Behavioral） |
-| 双机互通与人工弹窗验收行为 | 按[活动计划](plans/task-approval.md)验收表分方向（`A → B`、`B → A`）记录脱敏结果 | 受限触发拒绝越权命令与转发、审批端人工允许/拒绝可区分且无回退、关闭/超时后资源彻底回收 | 真实集成（Real Integration） / 人工验收（Human Acceptance） |
+| 双机互通与人工弹窗验收行为 | 在两台实机上按方向（`A → B`、`B → A`）验证 `open`/`status`/`run`/`close` 及人工允许/拒绝并记录脱敏结果 | 受限触发拒绝越权命令与转发、审批端人工允许/拒绝可区分且无回退、关闭/超时/断线后资源彻底回收 | 真实集成（Real Integration） / 人工验收（Human Acceptance） |
 
 ## 完成标准（Definition of Done）
 

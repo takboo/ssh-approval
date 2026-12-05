@@ -4,9 +4,9 @@
 
 | 读者要解决的问题 | 入口 |
 | --- | --- |
-| 当前命令、开发约定和验证方法 | [命令](../README.md) · [Agent 约定](../AGENTS.md) · [工作流](workflow.md) |
+| 当前命令、安装配置、开发约定和验证方法 | [命令](../README.md) · [Agent 约定](../AGENTS.md) · [工作流](workflow.md) |
 | 谁能请求签名、如何判断拒绝和撤销 | [安全边界](../SECURITY.md) |
-| 下一步做什么、两机如何验收、何时退役 Python | [已批准的双向 Go 计划](plans/task-approval.md) |
+| 未承诺候选想法与开放决策 | [未承诺待办](backlog.md) |
 
 ## L1 现行文档（当前已验证的磁盘事实）
 
@@ -19,7 +19,7 @@
 
 ## L2 活动计划（按需开启，完成后结算删除）
 
-- [双向 SSH 签名转发的 Go 实施计划](plans/task-approval.md) — 进行中（已完成 `open`/`status`/`run`/`close` 本地回环切片，持续跟踪双机真机剩余项与 Python 原型退役条件）。
+- 当前无活动 L2 计划。未承诺候选见 [docs/backlog.md](backlog.md)。
 
 ## 未承诺待办（Backlog）
 
