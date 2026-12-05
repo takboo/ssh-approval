@@ -19,7 +19,7 @@
 
 ## L2 活动计划（按需开启，完成后结算删除）
 
-- [双向 SSH 签名转发的 Go 实施计划](plans/task-approval.md) — 进行中（已完成本地回环切片，持续跟踪双机真机、人工弹窗与 Herdr 验收及 Python 原型退役条件）。
+- [双向 SSH 签名转发的 Go 实施计划](plans/task-approval.md) — 进行中（已完成 `open`/`status`/`run`/`close` 本地回环切片，持续跟踪双机真机剩余项与 Python 原型退役条件）。
 
 ## 未承诺待办（Backlog）
 
