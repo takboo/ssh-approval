@@ -16,6 +16,7 @@
 | 安全边界与凭据约束 | [SECURITY.md](../SECURITY.md) |
 | 工程工作流与变更面验证矩阵 | [docs/workflow.md](workflow.md) |
 | 任务状态机与双跳回连核心模块 | [internal/approval/README.md](../internal/approval/README.md) |
+| AI Agent 使用技能（`npx skills`） | [skills/ssh-approval/SKILL.md](../skills/ssh-approval/SKILL.md) |
 
 ## L2 活动计划（按需开启，完成后结算删除）
 

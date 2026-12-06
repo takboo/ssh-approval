@@ -45,6 +45,14 @@ ssh-approval version
 ssh-approval --help
 ```
 
+### 为 AI Agent 安装 Skill
+
+安装 CLI 后，可通过 `npx skills` 将仓库内置的 [skills/ssh-approval/SKILL.md](skills/ssh-approval/SKILL.md) 安装到支持 Agent Skills 的宿主，让 Agent 在无人值守机器遇到 SSH/Git 签名受阻或需要远端审批时自动按规范调用 `ssh-approval`：
+
+```sh
+npx skills add takboo/ssh-approval
+```
+
 ### 手动下载并校验 Release 压缩包
 
 每个 GitHub Release 提供 `darwin`/`linux` × `arm64`/`amd64` 四个预编译归档与 `SHA256SUMS`。下载目标平台归档及 `SHA256SUMS` 后先校验哈希，再解压运行：
