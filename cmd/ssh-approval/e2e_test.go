@@ -579,15 +579,19 @@ Host target
 	}
 }
 
-func (e *e2eEnv) runCLIContext(ctx context.Context, args ...string) (string, string, int, error) {
-	cmd := exec.CommandContext(ctx, e.binPath, args...)
+func (e *e2eEnv) commandEnv() []string {
 	var env []string
 	for _, kv := range os.Environ() {
-		if !strings.HasPrefix(kv, "SSH_AUTH_SOCK=") {
+		if !strings.HasPrefix(kv, "SSH_AUTH_SOCK=") && !strings.HasPrefix(kv, "GIT_") {
 			env = append(env, kv)
 		}
 	}
-	cmd.Env = append(env, "SSH_AUTH_SOCK="+e.defaultAgent.Sock())
+	return append(env, "SSH_AUTH_SOCK="+e.defaultAgent.Sock(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull)
+}
+
+func (e *e2eEnv) runCLIContext(ctx context.Context, args ...string) (string, string, int, error) {
+	cmd := exec.CommandContext(ctx, e.binPath, args...)
+	cmd.Env = e.commandEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -612,6 +616,17 @@ func (e *e2eEnv) runCLI(args ...string) (string, string, int) {
 		e.t.Fatalf("exec %v failed: %v", args, err)
 	}
 	return stdout, stderr, code
+}
+
+func (e *e2eEnv) runLocalGit(args ...string) string {
+	e.t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Env = e.commandEnv()
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		e.t.Fatalf("git %v failed: %v\n%s", args, err, out)
+	}
+	return strings.TrimSpace(string(out))
 }
 
 type taskStateView struct {
@@ -683,6 +698,7 @@ func TestE2EOpenRunClose(t *testing.T) {
 		t.Fatalf("open failed (code=%d): %s", code, stderr)
 	}
 	taskID := strings.TrimSpace(stdout)
+	t.Cleanup(func() { _, _, _ = env.runCLI("close", taskID, "--state-dir", env.stateDir) })
 	st := env.readTaskState(taskID)
 	wantAgentSock := filepath.Join(env.stateDir, taskID, "a.sock")
 	if st.AgentSock != wantAgentSock || st.ForwardedSock == "" || st.ForwardedSock == env.defaultAgent.Sock() {
@@ -703,17 +719,48 @@ func TestE2EOpenRunClose(t *testing.T) {
 		t.Fatalf("unexpected signs after run #1: approver=%d default=%d", afterRun1, env.defaultAgent.SignCount())
 	}
 
-	// Run #2: direct ssh + GIT_SSH_COMMAND reusing the same taskID.
+	// Reuse the task for another SSH connection, Git signing, and Git SSH.
 	stdout, stderr, code = env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "ok2")
 	if code != 0 || strings.TrimSpace(stdout) != "ok2" {
 		t.Fatalf("run #2 failed (code=%d) stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	stdout, stderr, code = env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "sh", "-c", `eval "$GIT_SSH_COMMAND target echo ok-git"`)
-	if code != 0 || strings.TrimSpace(stdout) != "ok-git" {
-		t.Fatalf("GIT_SSH_COMMAND run failed (code=%d) stdout=%q stderr=%q", code, stdout, stderr)
+	if env.approverAgent.ApprovedSignCount() <= afterRun1 || env.defaultAgent.SignCount() != 0 {
+		t.Fatalf("unexpected signs after run #2: approver=%d default=%d", env.approverAgent.ApprovedSignCount(), env.defaultAgent.SignCount())
 	}
-	if env.approverAgent.ApprovedSignCount() < afterRun1+2 || env.defaultAgent.SignCount() != 0 {
-		t.Fatalf("unexpected signs after run #2/git: approver=%d default=%d", env.approverAgent.ApprovedSignCount(), env.defaultAgent.SignCount())
+	repo := filepath.Join(env.root, "repo")
+	env.runLocalGit("init", "--quiet", "--template=", repo)
+	const signer = "fixture@example.invalid"
+	publicKey := env.approverAgent.AuthorizedKey() + "\n"
+	publicKeyPath := filepath.Join(env.root, "signer.pub")
+	allowedSignersPath := filepath.Join(env.root, "allowed-signers")
+	if err := os.WriteFile(publicKeyPath, []byte(publicKey), 0o600); err != nil {
+		t.Fatalf("write public signing key: %v", err)
+	}
+	if err := os.WriteFile(allowedSignersPath, []byte(signer+" "+publicKey), 0o600); err != nil {
+		t.Fatalf("write allowed signers: %v", err)
+	}
+	beforeSign := env.approverAgent.ApprovedSignCount()
+	stdout, stderr, code = env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "git", "-C", repo,
+		"-c", "user.name=SSH Approval Fixture", "-c", "user.email="+signer,
+		"-c", "gpg.format=ssh", "-c", "user.signingkey="+publicKeyPath,
+		"commit", "--allow-empty", "-S", "-m", "fixture")
+	if code != 0 {
+		t.Fatalf("Git commit -S failed (code=%d) stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	commit := env.runLocalGit("-C", repo, "rev-parse", "HEAD")
+	env.runLocalGit("-C", repo, "-c", "gpg.format=ssh", "-c", "gpg.ssh.allowedSignersFile="+allowedSignersPath, "verify-commit", commit)
+	if env.approverAgent.ApprovedSignCount() <= beforeSign || env.defaultAgent.SignCount() != 0 {
+		t.Fatalf("unexpected signs for Git commit -S: approver=%d default=%d", env.approverAgent.ApprovedSignCount(), env.defaultAgent.SignCount())
+	}
+
+	beforeRemote := env.approverAgent.ApprovedSignCount()
+	stdout, stderr, code = env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "git", "-C", repo, "ls-remote",
+		"--upload-pack=env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git-upload-pack", "ssh://target"+repo, "HEAD")
+	if code != 0 || strings.TrimSpace(stdout) != commit+"\tHEAD" {
+		t.Fatalf("Git ls-remote failed (code=%d) stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	if env.approverAgent.ApprovedSignCount() <= beforeRemote || env.defaultAgent.SignCount() != 0 {
+		t.Fatalf("unexpected signs for Git ls-remote: approver=%d default=%d", env.approverAgent.ApprovedSignCount(), env.defaultAgent.SignCount())
 	}
 
 	// Close + idempotent repeated close + cleanup verification.

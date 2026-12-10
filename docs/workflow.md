@@ -7,7 +7,8 @@
 | 改动 | 运行 |
 | --- | --- |
 | 文档与技能说明 | `mise exec -- go run ./tools/doccheck` |
-| Go 与 CLI | `mise run check` |
+| Go 与 CLI | `mise run check`，相关 CLI 路径按[回环验证技能](../.agents/skills/verify-ssh-approval/SKILL.md)重跑并留证 |
+| 回连代理的连接登记、到期与关闭 | `mise run check` 包含[有限状态撤销检查](../.agents/skills/verify-approval-revocation/SKILL.md) |
 | 工具链、门禁、脚本与 GitHub Actions | `mise run check` 和 `mise run release-smoke`（需要环境提供 Ruby） |
 
 提交应匹配跑过检查的内容。行为与相关文档同步更新。
