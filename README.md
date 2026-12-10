@@ -28,9 +28,12 @@ mise exec -- go run ./cmd/ssh-approval version
   ' EXIT
   ssh-approval status "$task_id"
   ssh-approval run "$task_id" -- ssh target echo ok
+  ssh-approval run "$task_id" -- ssh -J jump target echo ok
   ssh-approval run "$task_id" -- git ls-remote git@target:owner/repo.git HEAD
 )
 ```
+
+业务 SSH 支持 `-J jump`、`-o ProxyJump=jump`，也支持 SSH 配置中的 `ProxyJump`，包括 `run` 启动的 Git SSH。跳板和目标分别用同一个任务 agent 完成认证，跳板可以通过 SSH 别名配置 `HostName`、`User`、`Port` 和 `.pub` 公钥选钥。多跳按 `-J jump1,jump2` 的顺序连接，逗号链为后续跳板指定上一跳。首跳自身还有 `ProxyJump` 时，请把完整路径写成一条逗号链。生效的 `ProxyCommand` 或不支持的跳板地址会在建立 SSH 连接前报错。
 
 双向触发与目标配置约定（使用虚构别名占位）：
 - **受限触发（执行端 → 审批端）**：为触发方向生成独立于 Bitwarden 的专用密钥对，在审批端 `~/.ssh/authorized_keys` 中使用 `restrict,command="/opt/homebrew/bin/ssh-approval approve --to <executor> --agent <bitwarden-sock> --remote-bin /opt/homebrew/bin/ssh-approval"` 仅允许发起任务回连（不授予通用 shell 或端口/agent 转发）。

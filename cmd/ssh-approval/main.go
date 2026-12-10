@@ -67,6 +67,16 @@ func runWithContext(ctx context.Context, args []string, stdin io.Reader, stdout,
 		return runReceive(ctx, args[1:], stderr)
 	case "ssh-exec":
 		return runSSHExec(ctx, args[1:], stdin, stdout, stderr)
+	case "ssh-jump":
+		if len(args) < 4 {
+			fmt.Fprintln(stderr, "ssh-jump: missing execution lease or SSH command")
+			return 2
+		}
+		if err := approval.RunSSHJump(ctx, args[1], args[2], args[3:], stdin, stdout, stderr); err != nil {
+			fmt.Fprintf(stderr, "ssh-jump: %v\n", err)
+			return 1
+		}
+		return 0
 	default:
 		fmt.Fprintln(stderr, "Invalid arguments. Run ssh-approval --help for usage.")
 		return 2
@@ -279,6 +289,7 @@ func runSSHExec(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	fs.StringVar(&opts.TaskID, "task", "", "active task ID")
 	fs.StringVar(&opts.StateDir, "state-dir", "", "task state directory")
 	fs.StringVar(&opts.SSHConfig, "ssh-config", "", "path to SSH config file")
+	fs.StringVar(&opts.RunLease, "run-lease", "", "owning execution socket")
 	if err := fs.Parse(before); err != nil {
 		return 2
 	}

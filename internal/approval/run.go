@@ -27,6 +27,7 @@ type SSHExecOptions struct {
 	TaskID    string
 	StateDir  string
 	SSHConfig string
+	RunLease  string
 	Args      []string
 	Stdin     io.Reader
 	Stdout    io.Writer
@@ -133,7 +134,17 @@ func Run(ctx context.Context, opts RunOptions) (int, error) {
 	if gitSSHConfig == "" {
 		gitSSHConfig = state.SSHConfig
 	}
-	gitSSHCmd, err := buildGitSSHExecCommand(opts.TaskID, stateDir, gitSSHConfig)
+	lease, err := newSSHRunLease()
+	if err != nil {
+		return 1, err
+	}
+	defer lease.remove()
+	stop, err := lease.listen(ctx)
+	if err != nil {
+		return 1, err
+	}
+	defer stop()
+	gitSSHCmd, err := buildGitSSHExecCommand(opts.TaskID, stateDir, gitSSHConfig, lease.path)
 	if err != nil {
 		return 1, err
 	}
@@ -157,6 +168,14 @@ func Run(ctx context.Context, opts RunOptions) (int, error) {
 // SSHExec is invoked via GIT_SSH_COMMAND to apply the same active-task checks
 // and `ssh -G` preflight guard to every Git-spawned SSH connection.
 func SSHExec(ctx context.Context, opts SSHExecOptions) (int, error) {
+	if opts.RunLease != "" {
+		ownerCtx, stop, err := joinSSHRunLease(ctx, opts.RunLease)
+		if err != nil {
+			return 1, err
+		}
+		defer stop()
+		ctx = ownerCtx
+	}
 	stateDir := ResolveStateDir(opts.StateDir)
 	state, err := loadAndVerifyActiveTask(ctx, stateDir, opts.TaskID)
 	if err != nil {
@@ -166,30 +185,40 @@ func SSHExec(ctx context.Context, opts SSHExecOptions) (int, error) {
 }
 
 func runGuardedSSH(ctx context.Context, state *TaskState, optsSSHConfig string, userArgs []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	antiOpts := antiFallbackSSHOptions(state.AgentSock)
-	injected := make([]string, 0, len(antiOpts)+2+len(userArgs))
-	injected = append(injected, antiOpts...)
-
-	if !callerHasSSHConfigFlag(userArgs) {
-		effectiveCfg := optsSSHConfig
-		if effectiveCfg == "" {
-			effectiveCfg = state.SSHConfig
-		}
-		if effectiveCfg != "" {
-			injected = append(injected, "-F", effectiveCfg)
-		}
+	sshPath, err := exec.LookPath("ssh")
+	if err != nil {
+		return 1, err
 	}
-	injected = append(injected, userArgs...)
-
-	if err := validateGuardedSSH(ctx, injected, state.AgentSock); err != nil {
+	sshPath, err = filepath.Abs(sshPath)
+	if err != nil {
+		return 1, err
+	}
+	config := optsSSHConfig
+	if config == "" {
+		config = state.SSHConfig
+	}
+	env := append(stripEnvKeys(os.Environ(), "SSH_AUTH_SOCK"), "SSH_AUTH_SOCK="+state.AgentSock)
+	var scripts sshJumpScripts
+	defer scripts.remove()
+	injected, err := prepareBusinessSSH(ctx, sshPath, state.AgentSock, config, userArgs, env, &scripts)
+	if err != nil {
 		return 1, fmt.Errorf("ssh policy check failed: %w", err)
 	}
 
-	cmd := exec.CommandContext(ctx, "ssh", injected...)
+	cmd := exec.CommandContext(ctx, sshPath, injected...)
 	cmd.Stdin = stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	cmd.Env = append(stripEnvKeys(os.Environ(), "SSH_AUTH_SOCK"), "SSH_AUTH_SOCK="+state.AgentSock)
+	cmd.Env = env
+	if scripts.dir != "" {
+		stop, err := scripts.lease.listen(ctx)
+		if err != nil {
+			return 1, err
+		}
+		defer stop()
+		cmd.Env = posixSSHEnv(env)
+		cmd.WaitDelay = 2 * time.Second
+	}
 
 	if err := cmd.Run(); err != nil {
 		var exitErr *exec.ExitError
@@ -201,7 +230,7 @@ func runGuardedSSH(ctx context.Context, state *TaskState, optsSSHConfig string, 
 	return 0, nil
 }
 
-func buildGitSSHExecCommand(taskID, stateDir, sshConfig string) (string, error) {
+func buildGitSSHExecCommand(taskID, stateDir, sshConfig, lease string) (string, error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return "", fmt.Errorf("resolve executable for GIT_SSH_COMMAND: %w", err)
@@ -211,6 +240,7 @@ func buildGitSSHExecCommand(taskID, stateDir, sshConfig string) (string, error) 
 		"ssh-exec",
 		"--task", shellQuote(taskID),
 		"--state-dir", shellQuote(stateDir),
+		"--run-lease", shellQuote(lease),
 	}
 	if sshConfig != "" {
 		parts = append(parts, "--ssh-config", shellQuote(sshConfig))

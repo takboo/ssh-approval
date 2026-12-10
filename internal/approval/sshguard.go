@@ -27,6 +27,10 @@ var allowedPubKeyPrefixes = []string{
 }
 
 func antiFallbackSSHOptions(agentSock string) []string {
+	return append(sshAuthenticationOptions(agentSock), "-o", "ProxyJump=none", "-o", "ProxyCommand=none")
+}
+
+func sshAuthenticationOptions(agentSock string) []string {
 	return []string{
 		"-o", "IdentityAgent=" + agentSock,
 		"-o", "IdentityFile=none",
@@ -38,8 +42,6 @@ func antiFallbackSSHOptions(agentSock string) []string {
 		"-o", "PasswordAuthentication=no",
 		"-o", "KbdInteractiveAuthentication=no",
 		"-o", "GSSAPIAuthentication=no",
-		"-o", "ProxyJump=none",
-		"-o", "ProxyCommand=none",
 		"-o", "PKCS11Provider=none",
 		"-o", "ForkAfterAuthentication=no",
 		"-o", "PubkeyAuthentication=yes",
@@ -63,19 +65,13 @@ func stripEnvKeys(base []string, keys ...string) []string {
 	return env
 }
 
-func callerHasSSHConfigFlag(args []string) bool {
-	for _, arg := range args {
-		if arg == "--" || !strings.HasPrefix(arg, "-") || arg == "-" {
-			return false
-		}
-		if arg == "-F" || strings.HasPrefix(arg, "-F") {
-			return true
-		}
-	}
-	return false
+func validateSSHArgControlChars(sshArgs []string) error {
+	return scanSSHArgs(sshArgs, nil)
 }
 
-func validateSSHArgControlChars(sshArgs []string) error {
+// OpenSSH accepts options both before and immediately after the destination.
+// A -- or the first remote-command word ends option processing.
+func scanSSHArgs(sshArgs []string, visit func(argIndex, flagIndex, next int, value string)) error {
 	for _, arg := range sshArgs {
 		if strings.IndexByte(arg, 0) >= 0 {
 			return errors.New("ssh arguments must not contain NUL bytes")
@@ -105,11 +101,17 @@ func validateSSHArgControlChars(sshArgs []string) error {
 		}
 		for j := 1; j < len(arg); j++ {
 			if strings.IndexByte(sshFlagsWithArg, arg[j]) >= 0 {
+				start := i
+				value := arg[j+1:]
 				if j+1 == len(arg) && i+1 < len(sshArgs) {
 					i++
-					if strings.ContainsAny(sshArgs[i], "\r\n") {
+					value = sshArgs[i]
+					if strings.ContainsAny(value, "\r\n") {
 						return errors.New("ssh option argument must not contain CR or LF")
 					}
+				}
+				if visit != nil {
+					visit(start, j, i+1, value)
 				}
 				break
 			}
@@ -119,6 +121,10 @@ func validateSSHArgControlChars(sshArgs []string) error {
 }
 
 func parseSSHConfigG(ctx context.Context, sshArgs, env []string) (map[string]string, []string, error) {
+	return readSSHConfig(ctx, "ssh", sshArgs, env)
+}
+
+func readSSHConfig(ctx context.Context, sshPath string, sshArgs, env []string) (map[string]string, []string, error) {
 	if err := validateSSHArgControlChars(sshArgs); err != nil {
 		return nil, nil, err
 	}
@@ -126,7 +132,7 @@ func parseSSHConfigG(ctx context.Context, sshArgs, env []string) (map[string]str
 	checkArgs = append(checkArgs, "-G")
 	checkArgs = append(checkArgs, sshArgs...)
 
-	cmd := exec.CommandContext(ctx, "ssh", checkArgs...)
+	cmd := exec.CommandContext(ctx, sshPath, checkArgs...)
 	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -153,7 +159,11 @@ func parseSSHConfigG(ctx context.Context, sshArgs, env []string) (map[string]str
 			identityFiles = append(identityFiles, val)
 			continue
 		}
-		single[key] = strings.TrimSpace(val)
+		// ProxyCommand is compared byte for byte with the generated command.
+		if key != "proxycommand" {
+			val = strings.TrimSpace(val)
+		}
+		single[key] = val
 	}
 	return single, identityFiles, nil
 }
@@ -170,7 +180,7 @@ func validateCallbackSSH(ctx context.Context, sshArgs []string, expectedAgentSoc
 	return validateGuardedSSHWithForward(ctx, sshArgs, expectedAgentSock, expectedAgentSock)
 }
 
-func validateCommonSSHRestrictions(prefix string, single map[string]string) error {
+func validateCommonSSHRestrictions(prefix string, single map[string]string, expectedProxyCommand string) error {
 	if !isSSHFalse(single["controlmaster"]) {
 		return fmt.Errorf("%sresolved ControlMaster %q is not disabled", prefix, single["controlmaster"])
 	}
@@ -183,10 +193,14 @@ func validateCommonSSHRestrictions(prefix string, single map[string]string) erro
 	if !isSSHTrue(single["batchmode"]) {
 		return fmt.Errorf("%sresolved BatchMode %q is not enabled", prefix, single["batchmode"])
 	}
-	if pj := single["proxyjump"]; pj != "" && strings.ToLower(pj) != "none" {
-		return fmt.Errorf("%sresolved ProxyJump %q is not disabled", prefix, pj)
+	if pj, present := single["proxyjump"]; present && (expectedProxyCommand != "" || !strings.EqualFold(pj, "none")) {
+		return fmt.Errorf("%sresolved native ProxyJump %q is not disabled", prefix, pj)
 	}
-	if pc := single["proxycommand"]; pc != "" && strings.ToLower(pc) != "none" {
+	if pc := single["proxycommand"]; expectedProxyCommand != "" {
+		if pc != expectedProxyCommand || !isSSHFalse(single["proxyusefdpass"]) {
+			return fmt.Errorf("%sresolved proxy does not match the guarded ProxyCommand with ProxyUseFdpass disabled", prefix)
+		}
+	} else if pc != "" && !strings.EqualFold(pc, "none") {
 		return fmt.Errorf("%sresolved ProxyCommand %q is not disabled", prefix, pc)
 	}
 	if pk := single["pkcs11provider"]; pk != "" && strings.ToLower(pk) != "none" {
@@ -207,7 +221,10 @@ func validateGuardedSSHWithForward(ctx context.Context, sshArgs []string, expect
 	if err != nil {
 		return err
 	}
+	return validateGuardedSSHConfig(ctx, single, identityFiles, expectedAgentSock, expectedForwardAgent, "")
+}
 
+func validateGuardedSSHConfig(ctx context.Context, single map[string]string, identityFiles []string, expectedAgentSock, expectedForwardAgent, expectedProxyCommand string) error {
 	if got := single["identityagent"]; got != expectedAgentSock {
 		return fmt.Errorf("resolved IdentityAgent %q does not match expected task agent %q", got, expectedAgentSock)
 	}
@@ -216,7 +233,7 @@ func validateGuardedSSHWithForward(ctx context.Context, sshArgs []string, expect
 			return fmt.Errorf("resolved ForwardAgent %q does not match expected approver agent %q", got, expectedForwardAgent)
 		}
 	}
-	if err := validateCommonSSHRestrictions("", single); err != nil {
+	if err := validateCommonSSHRestrictions("", single, expectedProxyCommand); err != nil {
 		return err
 	}
 	if strings.ToLower(single["preferredauthentications"]) != "publickey" {
@@ -407,7 +424,7 @@ func validateTriggerSSH(ctx context.Context, sshArgs []string) error {
 	if fa := strings.ToLower(single["forwardagent"]); fa != "" && fa != "no" && fa != "false" && fa != "none" {
 		return fmt.Errorf("trigger resolved ForwardAgent %q must be disabled", single["forwardagent"])
 	}
-	return validateCommonSSHRestrictions("trigger ", single)
+	return validateCommonSSHRestrictions("trigger ", single, "")
 }
 
 func isSSHTrue(v string) bool {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -90,6 +91,7 @@ type mockSSHAgent struct {
 	reject        atomic.Bool
 	signCount     atomic.Int64
 	approvedCount atomic.Int64
+	keySigns      []atomic.Int64
 
 	mu          sync.Mutex
 	conns       map[net.Conn]struct{}
@@ -206,6 +208,7 @@ func newMultiKeyMockSSHAgent(t *testing.T, sockPath string, keys []mockAgentKey)
 	a := &mockSSHAgent{
 		sockPath: sockPath,
 		keys:     append([]mockAgentKey(nil), keys...),
+		keySigns: make([]atomic.Int64, len(keys)),
 		listener: ln,
 		conns:    make(map[net.Conn]struct{}),
 		closedCh: make(chan struct{}),
@@ -339,9 +342,6 @@ func (a *mockSSHAgent) handleMessage(msg []byte) []byte {
 				return []byte{sshAgentFailure}
 			}
 		}
-		if a.reject.Load() {
-			return []byte{sshAgentFailure}
-		}
 		keyBlob, rest, err := sshReadString(msg[1:])
 		if err != nil {
 			return []byte{sshAgentFailure}
@@ -349,11 +349,12 @@ func (a *mockSSHAgent) handleMessage(msg []byte) []byte {
 		var matched *mockAgentKey
 		for i := range a.keys {
 			if bytes.Equal(keyBlob, a.keys[i].pubBlob) {
+				a.keySigns[i].Add(1)
 				matched = &a.keys[i]
 				break
 			}
 		}
-		if matched == nil {
+		if matched == nil || a.reject.Load() {
 			return []byte{sshAgentFailure}
 		}
 		data, _, err := sshReadString(rest)
@@ -491,11 +492,17 @@ type e2eEnv struct {
 	stateDir      string
 	sshConfig     string
 	diskKeyConfig string
+	targetPort    int
 	defaultAgent  *mockSSHAgent
 	approverAgent *mockSSHAgent
 }
 
 func newE2EEnv(t *testing.T, withAuthorizedDiskKey bool) *e2eEnv {
+	t.Helper()
+	return newE2EEnvWithApproverKeys(t, withAuthorizedDiskKey, nil)
+}
+
+func newE2EEnvWithApproverKeys(t *testing.T, withAuthorizedDiskKey bool, keys []mockAgentKey) *e2eEnv {
 	t.Helper()
 	root, err := os.MkdirTemp("/tmp", "sa-*")
 	if err != nil {
@@ -506,7 +513,10 @@ func newE2EEnv(t *testing.T, withAuthorizedDiskKey bool) *e2eEnv {
 	binPath := getCompiledCLI(t)
 	stateDir := filepath.Join(root, "st")
 	defaultAgent := newMockSSHAgent(t, filepath.Join(root, "d.sock"), "default-agent")
-	approverAgent := newMockSSHAgent(t, filepath.Join(root, "a.sock"), "approver-agent")
+	if len(keys) == 0 {
+		keys = []mockAgentKey{generateMockAgentKey(t, "approver-agent")}
+	}
+	approverAgent := newMultiKeyMockSSHAgent(t, filepath.Join(root, "a.sock"), keys)
 
 	triggerKeyPath := filepath.Join(root, "trig")
 	triggerPub := generateSSHKey(t, triggerKeyPath)
@@ -574,6 +584,7 @@ Host target
 		stateDir:      stateDir,
 		sshConfig:     cfgPath,
 		diskKeyConfig: diskKeyConfig,
+		targetPort:    targetSSHD.port,
 		defaultAgent:  defaultAgent,
 		approverAgent: approverAgent,
 	}
@@ -779,6 +790,209 @@ func TestE2EOpenRunClose(t *testing.T) {
 	stdout, stderr, code = env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "-F", env.sshConfig, "target", "echo", "ok3")
 	if code == 0 || strings.TrimSpace(stderr) == "" || env.defaultAgent.SignCount() != 0 {
 		t.Fatalf("run #3 after close: code=%d stdout=%q stderr=%q defaultSigns=%d", code, stdout, stderr, env.defaultAgent.SignCount())
+	}
+}
+
+func TestE2EBusinessProxyJump(t *testing.T) {
+	const targetKey, jumpKey = 0, 1
+	jumpDiskKey := filepath.Join(t.TempDir(), "jump-key")
+	jumpPublicKey := generateSSHKey(t, jumpDiskKey)
+	env := newE2EEnvWithApproverKeys(t, false, []mockAgentKey{
+		generateMockAgentKey(t, "target"), loadOpenSSHEd25519Key(t, jumpDiskKey, "jump"),
+	})
+	jump := startTestSSHD(t, env.root, "jump", jumpPublicKey+"\n"+env.defaultAgent.AuthorizedKey(),
+		"-o", fmt.Sprintf("PermitOpen=127.0.0.1:%d", env.targetPort))
+	second := startTestSSHD(t, env.root, "second", jumpPublicKey+"\n"+env.defaultAgent.AuthorizedKey(),
+		"-o", fmt.Sprintf("PermitOpen=127.0.0.1:%d", jump.port))
+	baseConfig, err := os.ReadFile(env.sshConfig)
+	if err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(env.root, "unexpected-proxy-command")
+	config := filepath.Join(env.root, "jump-cfg")
+	if err := os.WriteFile(config, append(baseConfig, fmt.Appendf(nil, `
+Host jump-fixture
+  HostName 127.0.0.1
+  Port %d
+  ForwardAgent yes
+  IdentitiesOnly yes
+  IdentityFile %s.pub
+
+Host first-fixture
+  HostName 127.0.0.1
+  Port %d
+  IdentitiesOnly yes
+  IdentityFile %s.pub
+
+Host git-target
+  HostName 127.0.0.1
+  Port %d
+  ProxyJump jump-fixture
+
+Host command-target
+  HostName 127.0.0.1
+  Port %d
+  ProxyCommand touch %s
+`, jump.port, jumpDiskKey, second.port, jumpDiskKey, env.targetPort, env.targetPort, marker)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code := env.runCLI("open", "--via", "approver", "--host", "target",
+		"--ssh-config", env.sshConfig, "--state-dir", env.stateDir)
+	if code != 0 {
+		t.Fatalf("open failed (code=%d): %s", code, stderr)
+	}
+	taskID := strings.TrimSpace(stdout)
+	t.Cleanup(func() { _, _, _ = env.runCLI("close", taskID, "--state-dir", env.stateDir) })
+	run := func(args ...string) (string, string, int) {
+		return env.runCLI(append([]string{"run", taskID, "--state-dir", env.stateDir, "--ssh-config", config, "--"}, args...)...)
+	}
+	counts := func() [3]int64 {
+		return [3]int64{env.approverAgent.keySigns[jumpKey].Load(), env.approverAgent.keySigns[targetKey].Load(), env.defaultAgent.SignCount()}
+	}
+	checkSigns := func(t *testing.T, before, delta [3]int64) {
+		t.Helper()
+		want := [3]int64{before[0] + delta[0], before[1] + delta[1], before[2] + delta[2]}
+		if got := counts(); got != want {
+			t.Errorf("sign attempts (jump, target, local) = %v, want %v (started at %v)", got, want, before)
+		}
+	}
+
+	t.Run("explicit_jump", func(t *testing.T) {
+		shell := filepath.Join(env.root, "exec-rejecting-shell")
+		if err := os.WriteFile(shell, []byte("#!/bin/sh\nprintf 'invalid proxy stream\\n'\nexit 91\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("SHELL", shell)
+		before := counts()
+		out, stderr, code := run("ssh", "-F", config, "-J", "jump-fixture", "target", "echo", "jump-ok")
+		if code != 0 || strings.TrimSpace(out) != "jump-ok" {
+			t.Errorf("explicit jump: code=%d stdout=%q stderr=%q", code, out, stderr)
+		}
+		checkSigns(t, before, [3]int64{1, 1, 0})
+	})
+	t.Run("configured_git_jump", func(t *testing.T) {
+		repo := filepath.Join(env.root, "repo")
+		env.runLocalGit("init", "--quiet", "--template=", repo)
+		env.runLocalGit("-C", repo, "-c", "user.name=SSH Approval Fixture", "-c", "user.email=fixture@example.invalid",
+			"commit", "--allow-empty", "-m", "fixture")
+		commit := env.runLocalGit("-C", repo, "rev-parse", "HEAD")
+		before := counts()
+		out, stderr, code := run("git", "-C", repo, "ls-remote",
+			"--upload-pack=env GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null git-upload-pack", "ssh://git-target"+repo, "HEAD")
+		if code != 0 || strings.TrimSpace(out) != commit+"\tHEAD" {
+			t.Errorf("configured Git jump: code=%d stdout=%q stderr=%q", code, out, stderr)
+		}
+		checkSigns(t, before, [3]int64{1, 1, 0})
+	})
+	t.Run("chain", func(t *testing.T) {
+		before := counts()
+		out, stderr, code := run("ssh", "target", "-oProxyJump=first-fixture,jump-fixture", "echo", "chain-ok")
+		if code != 0 || strings.TrimSpace(out) != "chain-ok" {
+			t.Errorf("explicit chain: code=%d stdout=%q stderr=%q", code, out, stderr)
+		}
+		checkSigns(t, before, [3]int64{2, 1, 0})
+	})
+	t.Run("jump_rejects_without_disk_or_local_fallback", func(t *testing.T) {
+		before := counts()
+		env.approverAgent.SetReject(true)
+		defer env.approverAgent.SetReject(false)
+		out, stderr, code := run("ssh", "-Jjump-fixture", "target", "echo", "escape")
+		if code == 0 || out != "" || !strings.Contains(stderr, "agent refused operation") {
+			t.Errorf("rejected jump: code=%d stdout=%q stderr=%q", code, out, stderr)
+		}
+		checkSigns(t, before, [3]int64{1, 0, 0})
+	})
+	t.Run("arbitrary_proxy_command_is_never_run", func(t *testing.T) {
+		before := counts()
+		out, stderr, code := run("ssh", "command-target", "echo", "escape")
+		if code == 0 || out != "" || !strings.Contains(stderr, "ProxyCommand") {
+			t.Errorf("ProxyCommand: code=%d stdout=%q stderr=%q", code, out, stderr)
+		}
+		if _, err := os.Stat(marker); !os.IsNotExist(err) {
+			t.Errorf("ProxyCommand marker: want no file, got %v", err)
+		}
+		checkSigns(t, before, [3]int64{})
+	})
+	for _, args := range [][]string{{"ssh", "cancel-target", "true"}, {"git", "ls-remote", "ssh://cancel-target/fixture.git", "HEAD"}} {
+		t.Run("cancel_"+args[0], func(t *testing.T) {
+			listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer listener.Close()
+			if err := listener.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			config := filepath.Join(env.root, "cancel-"+args[0])
+			fixture := fmt.Sprintf(`Host stalled-jump
+  HostName 127.0.0.1
+  Port %d
+  ConnectTimeout 20
+Host cancel-target
+  HostName 127.0.0.1
+  Port %d
+  ProxyJump stalled-jump
+`, listener.Addr().(*net.TCPAddr).Port, env.targetPort)
+			if err := os.WriteFile(config, []byte(fixture), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			scriptDir := t.TempDir()
+			t.Setenv("TMPDIR", scriptDir)
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, env.binPath, append([]string{"run", taskID, "--ssh-config", config, "--state-dir", env.stateDir, "--"}, args...)...)
+			cmd.Env = env.commandEnv()
+			cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+			cmd.WaitDelay = 5 * time.Second
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan struct{})
+			var waitErr error
+			go func() {
+				waitErr = cmd.Wait()
+				close(done)
+			}()
+			defer func() {
+				cancel()
+				<-done
+			}()
+			conn, err := listener.AcceptTCP()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			input := bufio.NewReader(conn)
+			banner, err := input.ReadString('\n')
+			if err != nil || !strings.HasPrefix(banner, "SSH-") {
+				t.Fatalf("jump banner %q: %v", banner, err)
+			}
+			cancel()
+			select {
+			case <-done:
+				var exitErr *exec.ExitError
+				if !errors.As(waitErr, &exitErr) || exitErr.ExitCode() <= 0 {
+					t.Errorf("expected an unsuccessful CLI exit after SIGTERM, got %v", waitErr)
+				}
+			case <-time.After(4 * time.Second):
+				t.Fatal("wrapper did not exit after SIGTERM")
+			}
+			if err := conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := input.ReadByte(); err != io.EOF {
+				t.Fatalf("jump TCP must close after wrapper SIGTERM; got %v", err)
+			}
+			if files, err := os.ReadDir(scriptDir); err != nil || len(files) != 0 {
+				t.Errorf("proxy scripts left after cancellation: %v, err=%v", files, err)
+			}
+		})
+	}
+	if out, stderr, code := env.runCLI("run", taskID, "--state-dir", env.stateDir, "--", "ssh", "target", "echo", "task-still-usable"); code != 0 || strings.TrimSpace(out) != "task-still-usable" {
+		t.Fatalf("task should remain usable after command cancellation: %d stdout %q stderr %q", code, out, stderr)
 	}
 }
 
