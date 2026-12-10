@@ -42,7 +42,7 @@ if [ -n "$unformatted" ]; then
   exit 1
 fi
 go vet ./...
-go test ./...
+go test -race -timeout 120s ./...
 go run ./tools/doccheck
 mise run build
 scripts/test-hooks
@@ -52,3 +52,7 @@ scripts/check-secrets index
 [tasks.build]
 description = "Build the ssh-approval CLI in bin/"
 run = "go build -trimpath -o bin/ssh-approval ./cmd/ssh-approval"
+
+[tasks.release-smoke]
+description = "Build and verify the four release archives and Homebrew Formula"
+run = "scripts/test-release"

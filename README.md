@@ -2,7 +2,7 @@
 
 在一台 Mac 上运行的开发任务，有时需要人到那台机器的桌面批准 SSH 签名。ssh-approval 的目标是让任务继续在原处运行，让人能在手边那台 Mac 的现有 SSH agent 上确认。两台 Mac 可以互换角色，第一阶段面向 macOS、OpenSSH 和 Bitwarden 桌面版。
 
-**当前已完成 Go CLI 双向任务转发主链路与实机验证。** CLI 提供 `open`、`status`、`run`、`close`（以及审批端/执行端双跳回连辅助命令 `approve`、`receive`）与帮助、版本查询，已在两台真实 Mac 双向及本机 OpenSSH 回环测试中验证受限触发、多密钥精确选钥、跨 shell 复用、SSH/Git 签名、人工允许/拒绝无回退、断线、并发与 30 分钟硬到期清理。常驻应用（如 Herdr）重连接入作为待确认候选项记在[未承诺待办](docs/backlog.md)。
+**Go CLI 的任务转发已在两台 Mac 双向验收。** 验收覆盖受限触发、多密钥选钥、跨 shell 复用、SSH/Git 认证、人工允许和拒绝、断线、并发与硬到期清理。常驻应用重连接入见[未承诺待办](docs/backlog.md)。
 
 ## 本地运行
 
@@ -17,21 +17,26 @@ mise exec -- go run ./cmd/ssh-approval version
 任务级入口示例（使用虚构 SSH 别名）：
 
 ```sh
-task_id=$(ssh-approval open --via approver --host target)
-ssh-approval status "$task_id"
-ssh-approval run "$task_id" -- ssh target echo ok
-ssh-approval run "$task_id" -- git ls-remote git@target:owner/repo.git HEAD
-ssh-approval close "$task_id"
+(
+  set -e
+  task_id=$(ssh-approval open --via approver --host target)
+  trap 'result=$?
+    close_result=0
+    ssh-approval close "$task_id" || close_result=$?
+    if [ "$result" -ne 0 ]; then exit "$result"; fi
+    exit "$close_result"
+  ' EXIT
+  ssh-approval status "$task_id"
+  ssh-approval run "$task_id" -- ssh target echo ok
+  ssh-approval run "$task_id" -- git ls-remote git@target:owner/repo.git HEAD
+)
 ```
 
 双向触发与目标配置约定（使用虚构别名占位）：
 - **受限触发（执行端 → 审批端）**：为触发方向生成独立于 Bitwarden 的专用密钥对，在审批端 `~/.ssh/authorized_keys` 中使用 `restrict,command="/opt/homebrew/bin/ssh-approval approve --to <executor> --agent <bitwarden-sock> --remote-bin /opt/homebrew/bin/ssh-approval"` 仅允许发起任务回连（不授予通用 shell 或端口/agent 转发）。
 - **多密钥精确选钥**：审批端回连别名及执行端业务目标别名推荐在 `~/.ssh/config` 中配置 `IdentityFile <key.pub>` 与 `IdentitiesOnly yes`，避免多密钥 Bitwarden agent 触发目标侧 `MaxAuthTries`。
-- **硬到期不续期**：每个任务默认 30 分钟硬到期（可用 `--ttl` 缩短，`>= 1s` 且 `<= 30m`），`status` 与 `run` 均不续期，到期后自动回收。
 
-模块状态与调用约定见 [internal/approval/README.md](internal/approval/README.md)。
-
-开发构建的版本输出为 `ssh-approval dev`，也接受 `--version`。参与开发时运行 `mise run setup` 为当前仓库启用 Git hooks。已有自定义 hooks 时，setup 会提示如何保留原配置。`mise run check` 运行工程检查，`mise run build` 生成 `bin/ssh-approval`。运行这个 Go CLI 无需 Python。
+参与开发时运行 `mise run setup` 启用 Git hooks。检查和验收入口见[工作流](docs/workflow.md)。
 
 ## 安装与发布
 
@@ -47,7 +52,7 @@ ssh-approval --help
 
 ### 为 AI Agent 安装 Skill
 
-安装 CLI 后，可通过 `npx skills` 将仓库内置的 [skills/ssh-approval/SKILL.md](skills/ssh-approval/SKILL.md) 安装到支持 Agent Skills 的宿主，让 Agent 在无人值守机器遇到 SSH/Git 签名受阻或需要远端审批时自动按规范调用 `ssh-approval`：
+安装 CLI 后，可为支持 Agent Skills 的宿主安装[审批技能](skills/ssh-approval/SKILL.md)。
 
 ```sh
 npx skills add takboo/ssh-approval

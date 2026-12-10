@@ -388,20 +388,8 @@ func TestRunCLIUsageAndModes(t *testing.T) {
 			args: []string{"--version", "v0.1.0", "--repo", "takboo/ssh-approval", "--checksums", "/tmp/sums", "--formula-out", "/tmp/f.rb", "--source-dir", "."},
 		},
 		{
-			name: "no-downgrade in build mode",
-			args: []string{"--version", "v0.1.0", "--repo", "takboo/ssh-approval", "--out-dir", "/tmp/out", "--no-downgrade"},
-		},
-		{
-			name: "no-downgrade explicit false in build mode",
-			args: []string{"--version", "v0.1.0", "--repo", "takboo/ssh-approval", "--out-dir", "/tmp/out", "--no-downgrade=false"},
-		},
-		{
-			name: "no-downgrade without mode flags",
-			args: []string{"--version", "v0.1.0", "--repo", "takboo/ssh-approval", "--no-downgrade"},
-		},
-		{
-			name: "no-downgrade with prerelease version",
-			args: []string{"--version", "v0.1.0-rc.1", "--repo", "takboo/ssh-approval", "--checksums", "/tmp/sums", "--formula-out", "/tmp/f.rb", "--no-downgrade"},
+			name: "deprecated opt-out rejected in formula-only mode",
+			args: []string{"--version", "v0.1.0", "--repo", "takboo/ssh-approval", "--checksums", "/tmp/sums", "--formula-out", "/tmp/f.rb", "--no-downgrade=false"},
 		},
 		{
 			name: "invalid version",
@@ -428,6 +416,29 @@ func TestRunCLIUsageAndModes(t *testing.T) {
 	}
 }
 
+func TestRunRejectsInvalidStableVersionsInBothModes(t *testing.T) {
+	dir := t.TempDir()
+	buildArgs := []string{"--source-dir", dir, "--out-dir", filepath.Join(dir, "out")}
+	formulaArgs := []string{"--checksums", filepath.Join(dir, "SHA256SUMS"), "--formula-out", filepath.Join(dir, "ssh-approval.rb")}
+	for _, tc := range []struct {
+		version    string
+		diagnostic string
+	}{
+		{"v0.01.0", "invalid stable semver"},
+		{"v18446744073709551616.0.0", "invalid major version"},
+	} {
+		for mode, modeArgs := range map[string][]string{"build": buildArgs, "formula": formulaArgs} {
+			t.Run(tc.version+"/"+mode, func(t *testing.T) {
+				var stdout, stderr bytes.Buffer
+				args := append([]string{"--version", tc.version, "--repo", "example/ssh-approval"}, modeArgs...)
+				if code := run(args, &stdout, &stderr); code != 2 || !strings.Contains(stderr.String(), tc.diagnostic) {
+					t.Fatalf("exit %d, stderr %q, want exit 2 with %q", code, stderr.String(), tc.diagnostic)
+				}
+			})
+		}
+	}
+}
+
 func TestRunFormulaFromChecksumsCLI(t *testing.T) {
 	dir := t.TempDir()
 	sums := sampleChecksums()
@@ -438,13 +449,14 @@ func TestRunFormulaFromChecksumsCLI(t *testing.T) {
 		t.Fatalf("write SHA256SUMS: %v", err)
 	}
 
-	var stdout, stderr bytes.Buffer
-	code := run([]string{
+	args := []string{
 		"--version", "v0.3.0-rc.1",
 		"--repo", "takboo/ssh-approval",
 		"--checksums", sumsPath,
 		"--formula-out", formulaOut,
-	}, &stdout, &stderr)
+	}
+	var stdout, stderr bytes.Buffer
+	code := run(args, &stdout, &stderr)
 	if code != 0 {
 		t.Fatalf("run returned %d, stderr=%s", code, stderr.String())
 	}
@@ -460,6 +472,9 @@ func TestRunFormulaFromChecksumsCLI(t *testing.T) {
 	if string(gotBytes) != wantFormula {
 		t.Fatalf("rendered formula mismatch:\ngot:\n%s\nwant:\n%s", string(gotBytes), wantFormula)
 	}
+	if code := run(args, &stdout, &stderr); code != 0 {
+		t.Fatalf("rerendering the same prerelease returned %d, stderr=%s", code, stderr.String())
+	}
 
 	// Missing checksum file should fail with exit code 1.
 	stdout.Reset()
@@ -472,6 +487,22 @@ func TestRunFormulaFromChecksumsCLI(t *testing.T) {
 	}, &stdout, &stderr)
 	if code != 1 {
 		t.Fatalf("missing checksums returned %d, want 1", code)
+	}
+
+	stableFormula, err := renderFormula("v0.2.0", "0.2.0", "takboo/ssh-approval", sums)
+	if err != nil {
+		t.Fatalf("render stable formula: %v", err)
+	}
+	if err := os.WriteFile(formulaOut, []byte(stableFormula), 0o644); err != nil {
+		t.Fatalf("seed stable formula: %v", err)
+	}
+	stderr.Reset()
+	if code := run(args, &stdout, &stderr); code != 1 || !strings.Contains(stderr.String(), "use a new --formula-out path") {
+		t.Fatalf("prerelease replacement returned %d, stderr=%s", code, stderr.String())
+	}
+	gotBytes, err = os.ReadFile(formulaOut)
+	if err != nil || string(gotBytes) != stableFormula {
+		t.Fatalf("stable formula changed after prerelease replacement (read error: %v)", err)
 	}
 }
 
@@ -683,7 +714,6 @@ func TestRunFormulaNoDowngradeCLI(t *testing.T) {
 			"--repo", "takboo/ssh-approval",
 			"--checksums", sumsPath,
 			"--formula-out", formulaOut,
-			"--no-downgrade",
 		}, &stdout, &stderr)
 		if code != 0 {
 			t.Fatalf("run returned %d, stderr=%s", code, stderr.String())
@@ -719,7 +749,6 @@ func TestRunFormulaNoDowngradeCLI(t *testing.T) {
 				"--repo", "takboo/ssh-approval",
 				"--checksums", sumsPath,
 				"--formula-out", formulaOut,
-				"--no-downgrade",
 			}, &stdout, &stderr)
 			if code != 0 {
 				t.Fatalf("upgrade to %s returned %d, stderr=%s", ver, code, stderr.String())
@@ -755,7 +784,6 @@ func TestRunFormulaNoDowngradeCLI(t *testing.T) {
 			"--repo", "takboo/ssh-approval",
 			"--checksums", sumsPath,
 			"--formula-out", formulaOut,
-			"--no-downgrade",
 		}, &stdout, &stderr)
 		if code != 0 {
 			t.Fatalf("same-version run returned %d, stderr=%s", code, stderr.String())
@@ -804,7 +832,6 @@ func TestRunFormulaNoDowngradeCLI(t *testing.T) {
 					"--repo", "takboo/ssh-approval",
 					"--checksums", sumsPath,
 					"--formula-out", formulaOut,
-					"--no-downgrade",
 				}, &stdout, &stderr)
 				if code != 0 {
 					t.Fatalf("downgrade run returned %d, stderr=%s", code, stderr.String())
@@ -888,7 +915,6 @@ func TestRunFormulaNoDowngradeCLI(t *testing.T) {
 					"--repo", "takboo/ssh-approval",
 					"--checksums", sumsPath,
 					"--formula-out", formulaOut,
-					"--no-downgrade",
 				}, &stdout, &stderr)
 				if code != 1 {
 					t.Fatalf("corrupt formula (%s) returned %d, want 1 (stdout=%q stderr=%q)", tc.name, code, stdout.String(), stderr.String())
@@ -935,7 +961,6 @@ func TestRunFormulaNoDowngradeCLI(t *testing.T) {
 				"--repo", "takboo/ssh-approval",
 				"--checksums", sumsPath,
 				"--formula-out", formulaOut,
-				"--no-downgrade",
 			}, &stdout, &stderr)
 			if code != 1 {
 				t.Fatalf("live symlink returned %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
@@ -990,7 +1015,6 @@ func TestRunFormulaNoDowngradeCLI(t *testing.T) {
 				"--repo", "takboo/ssh-approval",
 				"--checksums", sumsPath,
 				"--formula-out", formulaOut,
-				"--no-downgrade",
 			}, &stdout, &stderr)
 			if code != 1 {
 				t.Fatalf("dangling symlink returned %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())

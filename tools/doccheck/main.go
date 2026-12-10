@@ -1,5 +1,5 @@
 // Command doccheck verifies EGM documentation invariants: local links,
-// heading anchors, non-empty module READMEs, and L3 exploratory RFC hygiene.
+// heading anchors, the root AGENTS.md size, module READMEs, and L3 RFC hygiene.
 package main
 
 import (
@@ -13,6 +13,8 @@ import (
 	"strings"
 	"unicode"
 )
+
+const maxAgentInstructionsBytes = 1024
 
 type rfcConfig struct {
 	enabled         bool
@@ -165,6 +167,9 @@ func checkDocs(rootDir string, cfg config) (report, error) {
 		raw, err := os.ReadFile(path)
 		if err != nil {
 			return err
+		}
+		if relFile == "AGENTS.md" && len(raw) > maxAgentInstructionsBytes {
+			addFailure(fmt.Sprintf("%s: %d bytes exceeds %d bytes; move on-demand guidance to docs/workflow.md", relFile, len(raw), maxAgentInstructionsBytes))
 		}
 		markdown := string(raw)
 		if d.Name() == "README.md" && strings.TrimSpace(markdown) == "" {

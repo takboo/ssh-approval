@@ -40,6 +40,27 @@ func TestCheckDocsValidFixture(t *testing.T) {
 	}
 }
 
+func TestCheckDocsLimitsRootAgentInstructionsByBytes(t *testing.T) {
+	root := t.TempDir()
+	instructions := strings.Repeat("甲", 341) + "\n" // 1024 bytes, including the newline.
+	writeFixtureFile(t, root, "AGENTS.md", instructions)
+	writeFixtureFile(t, root, "docs/AGENTS.md", instructions+"\n")
+	res, err := checkDocs(root, defaultConfig())
+	if err != nil || len(res.failures) != 0 {
+		t.Fatalf("1024-byte root AGENTS.md rejected: failures=%v err=%v", res.failures, err)
+	}
+
+	writeFixtureFile(t, root, "AGENTS.md", instructions+"\n")
+	res, err = checkDocs(root, defaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "AGENTS.md: 1025 bytes exceeds 1024 bytes; move on-demand guidance to docs/workflow.md"
+	if len(res.failures) != 1 || res.failures[0] != want {
+		t.Fatalf("want one root AGENTS.md size diagnostic %q, got %v", want, res.failures)
+	}
+}
+
 func TestCheckDocsCatchesBrokenLinksAnchorsReadmesAndOrphanRFC(t *testing.T) {
 	root := t.TempDir()
 	writeFixtureFile(t, root, "README.md", "# Root\n\n- [dead](docs/missing.md)\n- [bad-anchor](docs/README.md#no-such-heading)\n- [escape](../outside.md)\n")

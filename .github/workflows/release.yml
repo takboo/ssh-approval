@@ -13,36 +13,9 @@ concurrency:
 
 jobs:
   verify:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    uses: ./.github/workflows/check.yml
     permissions:
       contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
-        with:
-          version: "2026.12.0"
-          install_args: "--locked go gitleaks"
-      - name: Validate release tag format
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [[ ! "${GITHUB_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-            echo "Invalid release tag format: ${GITHUB_REF_NAME}" >&2
-            exit 1
-          fi
-      - name: Run repository checks
-        run: mise run check
-      - name: Scan Git history for secrets
-        if: matrix.os == 'ubuntu-latest'
-        run: mise exec -- scripts/check-secrets ci
 
   release:
     needs: verify
@@ -64,10 +37,6 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME}"
-          if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
-            echo "Invalid release tag format: ${version}" >&2
-            exit 1
-          fi
           version_no_v="${version#v}"
           dist_dir="${RUNNER_TEMP}/dist"
           verify_dir="${RUNNER_TEMP}/verify-bin"
@@ -162,22 +131,6 @@ jobs:
             --pattern SHA256SUMS \
             --dir "$checksum_dir" \
             --clobber
-      - name: Render and validate Homebrew Formula
-        shell: bash
-        run: |
-          set -euo pipefail
-          formula_dir="${RUNNER_TEMP}/Formula"
-          formula_path="${formula_dir}/ssh-approval.rb"
-          rm -rf "$formula_dir"
-          mkdir -p "$formula_dir"
-
-          mise exec -- go run ./tools/release \
-            --version "${GITHUB_REF_NAME}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --checksums "${RUNNER_TEMP}/checksums/SHA256SUMS" \
-            --formula-out "$formula_path"
-
-          ruby -c "$formula_path"
       - name: Publish Formula to Homebrew tap
         shell: bash
         env:
@@ -186,13 +139,12 @@ jobs:
           set -euo pipefail
           askpass=""
           tap_dir="${RUNNER_TEMP}/homebrew-tap"
-          formula_dir="${RUNNER_TEMP}/Formula"
           checksums_dir="${RUNNER_TEMP}/checksums"
           cleanup() {
             if [ -n "$askpass" ]; then
               rm -f "$askpass"
             fi
-            rm -rf "$tap_dir" "$formula_dir" "$checksums_dir"
+            rm -rf "$tap_dir" "$checksums_dir"
           }
           trap cleanup EXIT
 
@@ -218,8 +170,7 @@ jobs:
             --version "${GITHUB_REF_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
             --checksums "${checksums_dir}/SHA256SUMS" \
-            --formula-out "${tap_dir}/Formula/ssh-approval.rb" \
-            --no-downgrade
+            --formula-out "${tap_dir}/Formula/ssh-approval.rb"
           env -u HOMEBREW_TAP_TOKEN -u GIT_ASKPASS \
             ruby -c "${tap_dir}/Formula/ssh-approval.rb"
 

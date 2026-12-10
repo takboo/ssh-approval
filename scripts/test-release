@@ -1,0 +1,27 @@
+#!/bin/sh
+set -eu
+
+if ! command -v ruby >/dev/null 2>&1; then
+    echo 'ruby is required to validate Formula syntax' >&2
+    exit 1
+fi
+
+source_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$source_dir"
+
+out_dir=$(mktemp -d "${TMPDIR:-/tmp}/ssh-approval-release-smoke.XXXXXX")
+trap 'rm -rf -- "$out_dir"' EXIT
+trap 'exit 1' HUP INT TERM
+
+go run ./tools/release \
+    --version v0.0.0-ci \
+    --repo takboo/ssh-approval \
+    --out-dir "$out_dir"
+
+if command -v sha256sum >/dev/null 2>&1; then
+    (cd "$out_dir" && sha256sum -c SHA256SUMS)
+else
+    (cd "$out_dir" && shasum -a 256 -c SHA256SUMS)
+fi
+
+ruby -c "$out_dir/Formula/ssh-approval.rb"

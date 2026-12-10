@@ -48,14 +48,13 @@ var (
 const binaryName = "ssh-approval"
 
 type options struct {
-	version     string
-	repo        string
-	outDir      string
-	sourceDir   string
-	goBin       string
-	checksums   string
-	formulaOut  string
-	noDowngrade bool
+	version    string
+	repo       string
+	outDir     string
+	sourceDir  string
+	goBin      string
+	checksums  string
+	formulaOut string
 }
 
 func main() {
@@ -81,21 +80,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "release: %v\n", err)
 		return 2
 	}
-	if opts.noDowngrade {
-		if _, err := parseStableSemver(versionNoV); err != nil {
-			fmt.Fprintf(stderr, "release: --no-downgrade requires a stable release version (vMAJOR.MINOR.PATCH): %v\n", err)
+	var stableVersion *stableSemver
+	if !strings.Contains(versionNoV, "-") {
+		parsed, err := parseStableSemver(versionNoV)
+		if err != nil {
+			fmt.Fprintf(stderr, "release: %v\n", err)
 			return 2
 		}
+		stableVersion = &parsed
 	}
-
 	if opts.checksums != "" {
-		skipped, existingVer, err := runFormulaFromChecksums(opts, versionNoV)
+		skippedVersion, err := runFormulaFromChecksums(opts, versionNoV, stableVersion)
 		if err != nil {
 			fmt.Fprintf(stderr, "release: %v\n", err)
 			return 1
 		}
-		if skipped {
-			fmt.Fprintf(stdout, "skipping formula update: existing version %s is newer than %s\n", existingVer, versionNoV)
+		if skippedVersion != "" {
+			fmt.Fprintf(stdout, "skipping formula update: existing version %s is newer than %s\n", skippedVersion, versionNoV)
 			return 0
 		}
 		fmt.Fprintf(stdout, "rendered formula: %s\n", opts.formulaOut)
@@ -122,7 +123,6 @@ func parseArgs(args []string, stderr io.Writer) (options, error) {
 	fs.StringVar(&opts.goBin, "go-bin", "go", "Go compiler binary path (build mode)")
 	fs.StringVar(&opts.checksums, "checksums", "", "path to existing SHA256SUMS (formula-only mode)")
 	fs.StringVar(&opts.formulaOut, "formula-out", "", "output path for Formula/ssh-approval.rb (formula-only mode)")
-	fs.BoolVar(&opts.noDowngrade, "no-downgrade", false, "do not overwrite an existing formula with an older stable version (formula-only mode)")
 
 	if err := fs.Parse(args); err != nil {
 		return options{}, err
@@ -154,9 +154,6 @@ func parseArgs(args []string, stderr io.Writer) (options, error) {
 	}
 
 	if hasBuildMode {
-		if visited["no-downgrade"] {
-			return options{}, errors.New("ambiguous flags: --no-downgrade cannot be used in build mode")
-		}
 		if strings.TrimSpace(opts.outDir) == "" || strings.ContainsRune(opts.outDir, '\x00') {
 			return options{}, errors.New("--out-dir must be non-empty")
 		}
@@ -277,46 +274,46 @@ func runBuildAndPackage(opts options, versionNoV string) error {
 	return nil
 }
 
-func runFormulaFromChecksums(opts options, versionNoV string) (bool, string, error) {
+func runFormulaFromChecksums(opts options, versionNoV string, stableVersion *stableSemver) (skippedVersion string, err error) {
 	raw, err := os.ReadFile(opts.checksums)
 	if err != nil {
-		return false, "", fmt.Errorf("read checksums: %w", err)
+		return "", fmt.Errorf("read checksums: %w", err)
 	}
 	checksums, err := parseChecksums(string(raw), versionNoV)
 	if err != nil {
-		return false, "", err
+		return "", err
 	}
 	formula, err := renderFormula(opts.version, versionNoV, opts.repo, checksums)
 	if err != nil {
-		return false, "", fmt.Errorf("render formula: %w", err)
+		return "", fmt.Errorf("render formula: %w", err)
 	}
-	if opts.noDowngrade {
-		candidateVer, err := parseStableSemver(versionNoV)
-		if err != nil {
-			return false, "", fmt.Errorf("--no-downgrade requires a stable release version: %w", err)
+	existingRaw, exists, err := readExistingFormula(opts.formulaOut)
+	if err != nil {
+		return "", err
+	}
+	if exists {
+		if string(existingRaw) == formula {
+			return "", nil
 		}
-		existingRaw, exists, err := readExistingFormula(opts.formulaOut)
-		if err != nil {
-			return false, "", err
+		if stableVersion == nil {
+			return "", errors.New("use a new --formula-out path for a prerelease formula")
 		}
-		if exists {
-			existingVerStr, err := extractFormulaVersion(string(existingRaw))
-			if err != nil {
-				return false, "", fmt.Errorf("inspect existing formula %s: %w", opts.formulaOut, err)
-			}
-			existingVer, err := parseStableSemver(existingVerStr)
-			if err != nil {
-				return false, "", fmt.Errorf("inspect existing formula %s: %w", opts.formulaOut, err)
-			}
-			if compareStableSemver(candidateVer, existingVer) < 0 {
-				return true, existingVerStr, nil
-			}
+		existingVerStr, err := extractFormulaVersion(string(existingRaw))
+		if err != nil {
+			return "", fmt.Errorf("inspect existing formula %s: %w", opts.formulaOut, err)
+		}
+		existingVer, err := parseStableSemver(existingVerStr)
+		if err != nil {
+			return "", fmt.Errorf("inspect existing formula %s: %w", opts.formulaOut, err)
+		}
+		if compareStableSemver(*stableVersion, existingVer) < 0 {
+			return existingVerStr, nil
 		}
 	}
 	if err := writeFileAtomic(opts.formulaOut, []byte(formula), 0o644); err != nil {
-		return false, "", fmt.Errorf("write formula: %w", err)
+		return "", fmt.Errorf("write formula: %w", err)
 	}
-	return false, "", nil
+	return "", nil
 }
 
 type stableSemver struct {
